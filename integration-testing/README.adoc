@@ -59,7 +59,7 @@ HTTPS listener) and `7777` (the `HandleHttpRequest` flow pipeline). Keycloak is 
 |`testUser` / `drowssap`
 
 |Base image
-|`apache/nifi:2.10.0`
+|`apache/nifi:2.13.0`
 
 |NAR mount
 |repo-root `target/nifi-deploy/` -> `/opt/nifi/nifi-current/nar_extensions` (docker-compose mounts `../../../../target/nifi-deploy`, i.e. the reactor root, not a directory under `integration-testing/`)
@@ -208,7 +208,7 @@ All scripts are in `src/main/docker/`. They can be run from any directory.
 [source]
 ----
 src/main/docker/
-├── Dockerfile                     # NiFi container (based on apache/nifi:2.10.0)
+├── Dockerfile                     # NiFi container (based on apache/nifi:2.13.0)
 ├── docker-compose.yml             # NiFi + Keycloak orchestration
 ├── certificates/                  # Generated TLS certificates
 │   ├── keystore.p12              #   NiFi keystore

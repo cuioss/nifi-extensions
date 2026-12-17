@@ -1,4 +1,4 @@
-FROM apache/nifi:2.12.0@sha256:6f7f2840dbf178c6dd3fa13435b9b358f3be3c6fb7417de467a35a267f4d28ad
+FROM apache/nifi:2.13.0@sha256:bc4f695c6ae29c51b68062a16463fb4f6c93ccac8609e774d5097af0be034672
 
 # Set environment variables for faster startup and HTTPS configuration.
 # NiFi 2.x is HTTPS-only: setting both NIFI_WEB_HTTP_PORT and NIFI_WEB_HTTPS_PORT
