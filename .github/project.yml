@@ -2,8 +2,8 @@ name: nifi-extensions
 description: CUI NiFi processor extensions with Keycloak OIDC authentication
 
 release:
-  current-version: 0.8.0
-  next-version: 0.8.1-SNAPSHOT
+  current-version: 0.8.1
+  next-version: 0.9.0-SNAPSHOT
   create-github-release: true
 
 maven-build:
