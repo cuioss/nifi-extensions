@@ -233,6 +233,13 @@
                 <version>${version.rest-assured}</version>
                 <scope>test</scope>
             </dependency>
+            <!-- Since 7.0.0 REST Assured ships no JSON path engine; json-path-gpath supplies the GPath engine. -->
+            <dependency>
+                <groupId>io.rest-assured</groupId>
+                <artifactId>json-path-gpath</artifactId>
+                <version>${version.rest-assured}</version>
+                <scope>test</scope>
+            </dependency>
             <dependency>
                 <groupId>org.webjars</groupId>
                 <artifactId>font-awesome</artifactId>
@@ -488,8 +495,8 @@
                                      direct dependencyManagement entries beat a child's imported
                                      BOM (MNG-5971), but only for the artifacts actually listed.
                                      This project pins io.rest-assured only partially
-                                     (rest-assured, json-schema-validator - not json-path,
-                                     xml-path, rest-assured-common), so it is exposed.
+                                     (rest-assured, json-schema-validator, json-path-gpath -
+                                     not xml-path, rest-assured-common), so it is exposed.
                                      One block PER family: requireSameVersions demands a single
                                      version across everything matched in the same block.
                                      Kept in sync with cui-parent-pom, which this project cannot
