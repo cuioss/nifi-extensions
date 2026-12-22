@@ -120,7 +120,7 @@
              never properties - so there is nothing to inherit it from here. -->
         <version.lombok>1.18.48</version.lombok>
         <version.parsson>1.1.9</version.parsson>
-        <!-- Stays local although java-ee-orthogonal carries the same value: that BOM manages
+        <!-- Stays local although jakarta-ee-orthogonal carries the same value: that BOM manages
              io.rest-assured:rest-assured only, while the requireSameVersions block below demands one
              version across io.rest-assured:*. json-schema-validator is pinned off this property to
              keep the family whole; dropping it would split the very stack that rule guards. -->
@@ -130,7 +130,7 @@
         <!-- CUI-OSS -->
         <!-- The cuioss BOM version, imported below. A literal because this project's parent is
              org.apache.nifi:nifi-extension-bundles - there is no cuioss ancestor to inherit from. -->
-        <version.cui.parent>1.7.7</version.cui.parent>
+        <version.cui.parent>2.1.0</version.cui.parent>
         <version.token-sheriff>0.9.10</version.token-sheriff>
         <version.jjwt>0.13.0</version.jjwt>
         <!-- Stays local: cui-java-bom manages jspecify at compile scope, which would bundle it
@@ -167,7 +167,7 @@
             </dependency>
             <dependency>
                 <groupId>de.cuioss</groupId>
-                <artifactId>java-ee-orthogonal</artifactId>
+                <artifactId>jakarta-ee-orthogonal</artifactId>
                 <version>${version.cui.parent}</version>
                 <type>pom</type>
                 <scope>import</scope>
