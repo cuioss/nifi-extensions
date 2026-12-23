@@ -16,7 +16,7 @@ jobs:
     permissions:
       contents: write
     if: github.event.pull_request.merged == true || github.event_name == 'workflow_dispatch'
-    uses: cuioss/cuioss-organization/.github/workflows/reusable-maven-release.yml@bf7a743e97f7b2711e92f989f893c0d3e3f25267 # v0.48.0
+    uses: cuioss/cuioss-organization/.github/workflows/reusable-maven-release.yml@fa42ed8c88205dc3b31f1cf945c9e3a7a69cb9e0 # v0.49.0
     secrets:
       RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
