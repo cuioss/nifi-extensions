@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   integration-tests:
-    uses: cuioss/cuioss-organization/.github/workflows/reusable-maven-integration-tests.yml@757b04d28287918a4f4719865e6b8a898b55d89e # v0.50.0
+    uses: cuioss/cuioss-organization/.github/workflows/reusable-maven-integration-tests.yml@d8e540b7beac4481843cd33a08156bea95b28aa8 # v0.51.0
     with:
       report-name: integration-testing
       maven-args-input: verify -Pintegration-tests -pl integration-testing -am
