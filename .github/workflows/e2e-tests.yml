@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   e2e-tests:
-    uses: cuioss/cuioss-organization/.github/workflows/reusable-maven-integration-tests.yml@fa42ed8c88205dc3b31f1cf945c9e3a7a69cb9e0 # v0.49.0
+    uses: cuioss/cuioss-organization/.github/workflows/reusable-maven-integration-tests.yml@757b04d28287918a4f4719865e6b8a898b55d89e # v0.50.0
     with:
       report-name: e-2-e-playwright
       maven-args-input: verify -Pintegration-tests -pl e-2-e-playwright -am
