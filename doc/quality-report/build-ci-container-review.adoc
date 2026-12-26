@@ -1,0 +1,579 @@
+= Build, CI and Container Review
+:toc: left
+:toclevels: 2
+
+Scope: the Maven and npm build, the GitHub workflows, the release configuration, the two NAR files, and the Docker environment under `integration-testing/src/main/docker/`, reviewed at commit `35bcb05`.
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+The workflows call reusable workflows of the organization repository `cuioss/cuioss-organization`.
+They were read in exactly the pinned version (v0.51.0).
+The archives were inspected as built from this commit.
+No container was started for this review, so statements about running containers follow from the scripts and the image sources.
+
+Paths that start with `docker/` are relative to `integration-testing/src/main/`.
+
+== Verdict
+
+Against pull requests from outside, the CI pipeline is well protected: every workflow is pinned to a commit, starts with read-only rights and gives them no keys, and three required checks protect `main`, also in the merge queue.
+
+One weak side is what happens after the merge: the keys for publishing lie next to the build tools (xref:security-review.adoc#_sec_116[SEC-116]), and no change needs the approval of a second person (xref:security-review.adoc#_sec_124[SEC-124]).
+The other one is local work: the documented commands can test or run an old build without a warning, in four different ways.
+Two findings need attention soon: the test certificate expires on 5 March 2027 and then blocks every code change, and the test environment offers its administration ports to the whole network with published passwords.
+
+== Major findings
+
+[[_bld_101]]
+=== BLD-101 — The documented integration and end-to-end test commands can test the NAR files of an earlier build
+
+* Severity: MAJOR | Category: test validity, false security | Evidence: executed (the script), source (the test lanes)
+* Location: `docker/scripts/deploy-and-start.sh:34`, `docker/copy-deployment.sh:30-33`, `AGENTS.md:27`
+
+Both container test lanes call `copy-deployment.sh --skip-build`.
+The flag only asks whether any NAR file exists, not which version it has or how old it is.
+The reactor of the documented command `verify -Pintegration-tests -pl integration-testing -am` contains only the root project and the test module, so nothing else builds the NAR files either.
+
+This is a real state, not a theoretical one: in one working copy on the review machine, `pom.xml` says 0.9.0-SNAPSHOT while the `target` directories hold only 0.8.1-SNAPSHOT files.
+In a trial with such a state and a stand-in for Maven, the script did not call Maven and deployed the old files.
+
+*Consequence:* a developer changes the gateway, runs the documented command, and all tests pass against the old code.
+CI is not affected, because it starts from an empty checkout.
+`integration-testing/README.adoc:304` mentions that the build is skipped, but not that the tests then say nothing about the current source.
+
+*Recommendation:* always run the nested build in the test lanes, and run it with `clean`, because otherwise the new NAR file can contain the old classes again (BLD-102).
+Or skip it only when the NAR file has the current project version and is newer than all sources.
+At the least, fail on a version mismatch and print version and build time of the tested NAR.
+
+[[_bld_102]]
+=== BLD-102 — A build without `clean` packs old and new versions of the same library into one NAR, and NiFi usually loads the old one
+
+* Severity: MAJOR | Category: correctness, misleading comment | Evidence: executed, source (the two effects in a running NiFi)
+* Location: `docker/copy-deployment.sh:36`, `:41-46`, `:51-52`, `.claude/skills/deploy/SKILL.md:106-115`
+
+The nested build is `./mvnw package ...` without `clean`.
+Three facts work together:
+
+. The NAR plugin copies the libraries into `target/classes/META-INF/bundled-dependencies`, never removes what is already there, and packs the whole directory.
+. NiFi sorts the bundled JAR files by name (`NarClassLoader.updateClasspath`), and the first match wins.
+`nifi-cuioss-common-0.8.1-SNAPSHOT.jar` comes before `nifi-cuioss-common-0.9.0-SNAPSHOT.jar`.
+. The script copies `nifi-cuioss-nar-*.nar`, so every version in the `target` directory is deployed.
+The comment above promises that this "guarantees exactly one version is deployed".
+
+Test with the API NAR, which was built first as version 0.8.1 with `cui-http` 3.1, and then as 0.9.0 with `cui-http` 3.2 and without `clean`:
+
+* The new NAR file contained both versions of the interfaces and of `cui-http`.
+* NiFi's class loader showed version 0.9.0, but took the interfaces of 0.8.1 and `cui-http` 3.1.
+* In a separate trial with a stand-in for Maven, the script deployed the NAR files of both versions.
+
+*Consequence:* after a version change, NiFi either stops with "Encountered duplicate UI" or shows the new version and executes old classes.
+After a plain library update there is no crash at all; NiFi uses the file whose name comes first in the alphabet.
+That is usually the old one (`cui-http-3.1` before `cui-http-3.2`), but not always (`0.9.10` comes before `0.9.6`).
+Releases are built from a fresh checkout and are not affected.
+The runbook explains the crash with two NAR versions side by side and recommends deleting the old NAR files.
+That removes the crash and leaves the old JAR files inside the new NAR.
+
+*Recommendation:* use `clean package`, copy only the file with the current project version, and correct the comment and the runbook.
+A check that fails when a library appears twice in a NAR would protect releases as well.
+
+[[_bld_103]]
+=== BLD-103 — `run-and-deploy.sh` never rebuilds the NiFi image
+
+* Severity: MAJOR | Category: correctness, test validity | Evidence: source, executed (the image on the review machine)
+* Location: `docker/start-nifi.sh:23`, `docker/Dockerfile:1`, `:18`, `integration-testing/README.adoc:150`
+
+The script starts NiFi with `docker compose up -d nifi`.
+Compose then builds an image only when none exists; `--build` is passed only in the Maven lanes (`docker/scripts/deploy-and-start.sh:41`).
+The NiFi version, the flow and everything under `nifi/conf/` are part of the image.
+
+On the review machine the image is five months old and contains NiFi 2.10.0, while the Dockerfile requires 2.13.0.
+
+*Consequence:* changes to the NiFi version, the flow, the NiFi configuration and the truststore are ignored without a message.
+The documentation stresses that the script "always rebuilds NARs", which is true and hides that the image is not rebuilt.
+
+*Recommendation:* pass `--build --renew-anon-volumes` in `start-nifi.sh`; with an unchanged image Docker takes every layer from its cache.
+`--build` alone is not enough while an old container exists.
+The NiFi image declares `conf` as a volume, and Compose hands the volume of the old container, with the old flow, properties and truststore, to the new one.
+Print the version of the running NiFi at the end.
+
+[[_bld_104]]
+=== BLD-104 — The test certificate expires on 5 March 2027, and the required end-to-end check then fails for every code change
+
+* Severity: MAJOR | Category: build, CI | Evidence: executed (end date, behavior of Node and Java), source (effect on the checks)
+* Location: `docker/certificates/localhost.crt`, `e-2-e-playwright/pom.xml:157`, `e-2-e-playwright/utils/keycloak-token-service.js:41`, `docker/maintenance/generate-certificates.sh:26`
+
+The certificate is valid until 5 March 2027, 08:22 GMT.
+The end-to-end tests fetch Keycloak tokens with `fetch` in Node and trust the certificate through `NODE_EXTRA_CA_CERTS`.
+Node refuses an expired certificate even when it is trusted, which was confirmed with a throwaway certificate.
+`e2e-tests / conclusion` is one of the three required checks for `main`.
+
+*Consequence:* from that day on, no pull request with code changes can be merged, including Dependabot updates, until somebody finds the cause.
+The Java integration tests stay green, because the JDK accepts a certificate that is itself in the truststore without checking its date.
+The failure therefore appears in one lane only, as "fetch failed", and does not look like a certificate problem.
+The date is written nowhere; `integration-testing/README.adoc:309` only says "1-year validity".
+
+*Recommendation:* renew the certificate now with a long validity, or generate it at the start of each lane.
+Add a check that fails with a clear message some weeks before the end date.
+Two other findings get in the way of a renewal: the script stops half-way on macOS (BLD-108), and the image keeps the old truststore (BLD-103).
+
+[[_bld_105]]
+=== BLD-105 — The test environment offers its administration ports to the whole network, with passwords published in this repository
+
+* Severity: MAJOR | Category: security | Evidence: executed (`docker compose config`), source (effect)
+* Location: `docker/docker-compose.yml:7-9`, `:86-87`, `docker/test-credentials.env:50-62`, `README.adoc:85-108`
+
+The ports for NiFi (9095), the flow (7777), the gateway (9443) and Keycloak (9085, 9086) are published without a host address; `docker compose config` shows none for any of the five.
+Docker then listens on every network interface, and on Linux published ports also bypass common host firewalls.
+The NiFi login and the Keycloak administrator are in this repository, and the root README invites readers to start this "sandbox".
+
+*Consequence:* anyone in the same network can log in to NiFi as the published user, who has all permissions, and add a processor that runs commands.
+That gives command execution inside the container and access to whatever the container can reach.
+The setting `NIFI_WEB_PROXY_HOST` is no protection, because it only checks a header that the caller sets.
+The rating is not higher because this is a local test environment.
+
+*Recommendation:* publish the ports on the loopback address only, for example `"127.0.0.1:9095:8443"`.
+All scripts, tests and documents already use `localhost`, so nothing else has to change.
+
+[[_bld_106]]
+=== BLD-106 — The token validation library that NiFi executes comes from the API NAR, which the documentation describes as interfaces only
+
+* Severity: MAJOR | Category: security, documentation | Evidence: executed (old API NAR with the new main NAR), source (old and new files side by side)
+* Location: `nifi-cuioss-api/pom.xml:34-38`, `README.adoc:57-60`, `:64-71`, `nifi-cuioss-api/README.adoc:3`, `doc/architecture/README.adoc:15-16`
+
+Both NAR files contain `token-sheriff-validation`, `cui-http`, `cui-java-tools` and `dsl-json`.
+The API NAR is the parent class loader of the main NAR, and NiFi asks the parent first, so the copies in the main NAR are never used.
+The README says the opposite: the API NAR holds "Controller Service API interfaces", the main NAR "all dependencies".
+
+When the exact version of the API NAR is missing, NiFi takes the only one it finds and writes a single INFO line (`NarClassLoaders:251-265`).
+
+*Consequence:* an operator who updates only `nifi-cuioss-nar`, because the fix is expected there, sees the new version in NiFi and still validates tokens with the old library.
+
+Test with NiFi's own class loaders, the main NAR of this version and an API NAR with the libraries of 0.6.0:
+
+* The processor had the version 0.9.0.
+* The service could be enabled, a valid token was accepted, and one with a changed signature was refused.
+* The tokens were checked by version 0.9.2 of the library instead of 0.9.10.
+
+Nothing fails while loading either: compared with API NAR files that contain the libraries of 0.6.0 and 0.7.0, no class or method that the present main NAR uses is missing.
+If the old files stay next to the new ones, NiFi loads both, and existing flows keep the old version until somebody chooses "Change version" (NiFi 2.13.0, `BundleUtils.java:90-105`).
+The token test in the configuration UI uses a third copy from its own WAR and may answer differently from the gateway.
+"Both NARs must be deployed together" (`README.adoc:60`) does not mention versions, and there are no upgrade instructions.
+
+*Recommendation:* document that the API NAR carries the validation library, that both files must have the same version, and that an upgrade starts with removing the old files.
+Log the library version in effect when the controller service is enabled.
+Declare the shared libraries as `provided` in the main NAR and in the WAR, so that only one copy exists.
+
+== Minor findings
+
+[[_bld_107]]
+=== BLD-107 — `check-status.sh` reports services that do not answer as healthy
+
+* Severity: MINOR | Category: correctness, fails open | Evidence: executed
+* Location: `docker/check-status.sh:181-185`, `:154`, used in `.claude/skills/deploy/SKILL.md:35`, `:55`
+
+[source,bash]
+----
+http_code=$(curl ... -w "%{http_code}" "$url" 2>/dev/null || echo "000")
+if [[ "$http_code" != "000" ]]; then
+----
+
+When the connection fails, `curl` already prints `000` and returns an error, and `echo` adds a second `000`.
+The value is `000000`, so the check passes.
+Any HTTP error, such as 503, counts as healthy too, and line 154 accepts the status "Up 2 minutes (unhealthy)".
+
+*Consequence:* while both containers run but nothing answers on the ports, for example while NiFi starts, the script prints "All services are healthy and ready!" and returns 0.
+A container that does not run at all is reported correctly.
+The runbook uses it to verify a deployment, once with `--quiet`, where the exit code is the only signal.
+
+*Recommendation:* replace `|| echo "000"` with `|| true` and accept only the expected status codes, or read the health state that Docker keeps anyway.
+The function `is_container_healthy` (`docker/check-status.sh:162-170`) is meant for this, but nothing calls it, and its pattern also matches "unhealthy".
+The documented variables `NIFI_URL` and `KEYCLOAK_URL` do nothing, because the script overwrites them before it reads them (`docker/check-status.sh:24-25`, `:85-86`).
+
+[[_bld_108]]
+=== BLD-108 — The certificate script deletes the existing certificates and then stops half-way on macOS
+
+* Severity: MINOR | Category: correctness, platform differences | Evidence: executed (the failing command)
+* Location: `docker/maintenance/generate-certificates.sh:7`, `:28-48`, `:100-102`, `docker/maintenance/verify-certificates.sh:16-50`
+
+Lines 100 to 102 use `sed -i "s/.../" file`.
+The `sed` of macOS takes the next argument as a backup suffix, fails and leaves the file unchanged.
+With `set -e` the script ends there, after it has deleted `localhost.crt` and `localhost.key` and before it writes them again.
+
+*Consequence:* the person who renews the certificate (BLD-104) on macOS ends up with a new NiFi keystore and without the two files that Keycloak needs.
+`verify-certificates.sh` does not notice: it calls `curl -k`, ignores every result and always ends with "Certificate verification complete."
+
+*Recommendation:* remove the three `sed` lines, because `nifi.properties` already contains these values.
+Write the new files to a temporary directory and move them at the end.
+
+[[_bld_109]]
+=== BLD-109 — When an end-to-end test fails, the container logs that CI wants to publish do not exist
+
+* Severity: MINOR | Category: CI | Evidence: executed (two CI runs)
+* Location: `e-2-e-playwright/pom.xml:135-161`, `:164-185`, `.github/workflows/e2e-tests.yml:30-32`, `docker/scripts/stop-containers.sh:19-29`
+
+The Playwright step runs in the phase `integration-test` and fails the build at once.
+Maven never reaches `post-integration-test`, where the logs are collected and the containers are stopped.
+The runs 37895050803 and 38731957772 both show "1 failed", "BUILD FAILURE" and then "Log file not found, skipping" for NiFi and Keycloak.
+
+*Consequence:* the log that would tell a server error from a slow page is lost exactly when it is needed.
+Locally, the containers stay up with the open ports of BLD-105.
+`stop-containers.sh` also collects logs only from services that are still running, so the log of a crashed NiFi is dropped.
+
+*Recommendation:* let the Playwright step record its exit code and fail the build in the phase `verify`, after the cleanup.
+Collect the logs of stopped containers as well.
+
+[[_bld_110]]
+=== BLD-110 — The command documented as "Quality gate" checks no gate, and the coverage rule and the pre-commit recipes never run in CI
+
+* Severity: MINOR | Category: quality gates, false security | Evidence: source
+* Location: `AGENTS.md:25`, `:28`, `:55`, `:72`, `pom.xml:574-598`, `:632-651`, `:658`
+
+[cols="3,3,1",options="header"]
+|===
+|Check |Runs in CI |Can stop a merge
+|Enforcer rules, unit tests, Jest with thresholds, ESLint, Stylelint |every build |yes
+|Sonar quality gate for new code |pull requests and `main`, not for Dependabot, not in the merge queue |yes
+|JaCoCo rule, 80 percent of instructions and branches (profile `coverage`) |never |no
+|Pre-commit recipes (profile `pre-commit`) |never |no
+|Javadoc |only with the snapshot deployment and at a release |no
+|===
+
+`verify -Psonar`, called "Quality gate" in `AGENTS.md`, starts no analysis: the profile declares the Sonar plugin without an execution.
+It is the same as `verify` with a JaCoCo report.
+The coverage rule works when somebody runs it, but it passes silently for a module without execution data; `nifi-cuioss-api` is skipped this way today.
+
+*Consequence:* a pull request can remove tests of old code, and nothing notices, because Sonar looks only at new code.
+A pull request can also be merged without the pre-commit run that `AGENTS.md:72` requires.
+
+*Recommendation:* run the coverage profile in one CI job, and the pre-commit profile followed by `git diff --exit-code` in another, or say that both are voluntary.
+Correct "80% Java line coverage" (`AGENTS.md:55`): the rule measures instructions and branches.
+
+[[_bld_111]]
+=== BLD-111 — `redeploy-nifi.sh` in a second checkout restarts the container of the first one and reports success
+
+* Severity: MINOR | Category: correctness | Evidence: source
+* Location: `docker/docker-compose.yml:1`, `:35`, `docker/redeploy-nifi.sh:20`, `docker/scripts/deploy-and-start.sh:27`
+
+The compose file sets no project name, so every checkout uses the name `docker`, taken from the directory.
+`docker compose restart nifi` selects the container by project and service name, and a restart does not change the mounted directory.
+
+*Consequence:* the new NAR goes to the directory of the second checkout, while the restarted container still mounts the directory of the first.
+In the other direction, a test lane in one checkout runs `docker compose down -v` and removes the stack of the other, including its volumes.
+The runbook explains the shared name (`.claude/skills/deploy/SKILL.md:151`), but the scripts check nothing.
+
+*Recommendation:* set an explicit project name, and let `redeploy-nifi.sh` stop when the running container mounts a different directory.
+
+[[_bld_112]]
+=== BLD-112 — The command without a module starts two test modules that share one container stack at the same time
+
+* Severity: MINOR | Category: build | Evidence: likely (the parallel schedule was seen, the collision was not)
+* Location: `.mvn/maven.config:1`, `integration-testing/pom.xml:137-177`, `e-2-e-playwright/pom.xml:112-185`, documented in `doc/guides/BuildingGuide.adoc:51`
+
+`-T1C` builds independent modules in parallel.
+Neither test module depends on the other, and both begin with `docker compose down -v` for the shared project.
+
+*Consequence:* one module removes the containers while the other is testing against them.
+The result looks like a flaky test.
+CI and `AGENTS.md:27` always select one module and are not affected.
+
+*Recommendation:* correct the documentation to the form with `-pl`, and let `deploy-and-start.sh` take a lock.
+
+[[_bld_113]]
+=== BLD-113 — The published project file of `nifi-cuioss-nar` depends on a WAR that is not published
+
+* Severity: MINOR | Category: release | Evidence: source
+* Location: `pom.xml:350-352`, `:421-425`, `nifi-cuioss-nar/pom.xml:48-52`
+
+`nifi-cuioss-ui` is excluded from publishing; the comment calls the excluded modules "test-only", which is wrong for this one.
+`nifi-cuioss-nar` still lists it as a dependency of type `war`.
+
+*Consequence:* whoever declares `nifi-cuioss-nar` as a Maven dependency, for example to assemble a NiFi image, gets a build that cannot resolve the WAR.
+Downloading the NAR by hand works.
+
+*Recommendation:* mark the WAR dependency as `<optional>true</optional>`, or publish the WAR.
+
+[[_bld_114]]
+=== BLD-114 — The installation instructions send users to GitHub releases, which contain no NAR files
+
+* Severity: MINOR | Category: documentation | Evidence: executed
+* Location: `README.adoc:64`
+
+Step 1 says to download both NAR files "from GitHub Releases or Maven Central".
+All eleven releases, from v0.1.0 to 0.8.1, have no attached files.
+The second link leads to `nifi-cuioss-nar` only, not to the equally necessary `nifi-cuioss-api-nar`.
+
+*Consequence:* a new user finds only source archives behind the first link.
+
+*Recommendation:* attach both NAR files to each release, or link both artifacts on Maven Central.
+How an operator can check the origin of a file is a finding of its own; see xref:security-review.adoc#_sec_125[SEC-125].
+
+[[_bld_115]]
+=== BLD-115 — A release counts as successful once the files are uploaded
+
+* Severity: MINOR | Category: release | Evidence: source
+* Location: `pom.xml:418-420`, `.claude/skills/release/SKILL.md:235-243`
+
+The publishing plugin is configured with `<waitUntil>uploaded</waitUntil>` and returns before the server has validated the bundle; its default would be to wait for the validation.
+The runbook step "Verify the release landed" checks the tag and the GitHub release only.
+
+*Consequence:* if Maven Central rejects a bundle, the workflow is green, tag and release exist, and no artifact is available.
+A rejected bundle has already made a release of a sister project fail, as the comment in `.github/dependabot.yml:18-21` says.
+
+*Recommendation:* wait until `validated` or `published`, and check in the runbook that both NAR files can be downloaded.
+
+[[_bld_116]]
+=== BLD-116 — The NAR lacks the license texts of two bundled libraries, and most source files claim to belong to the Apache Software Foundation
+
+* Severity: MINOR | Category: license | Evidence: executed (contents); the legal judgement is the maintainer's
+* Location: `nifi-cuioss-nar/pom.xml:3-5` and the headers of the Java files
+
+`dsl-json-2.1.0.jar` (BSD 3-Clause) and `json-schema-1.9.1.jar` (MIT) contain no license file, and the NAR does not add one.
+Both licenses ask for their text and copyright notice in binary distributions.
+
+Separately, 74 of 75 production Java files and 62 of 64 test files begin with "Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements. See the NOTICE file distributed with this work".
+This is not a project of the foundation, and the repository has no NOTICE file.
+
+*Consequence:* a license scan flags the archive, and readers draw a wrong conclusion about who owns the code.
+
+*Recommendation:* add the two texts under `META-INF/licenses`, and replace the headers with the project's own copyright line.
+
+[[_bld_117]]
+=== BLD-117 — The icon library is packed twice and makes up about 70 percent of the main NAR
+
+* Severity: MINOR | Category: packaging, duplication | Evidence: executed
+* Location: `nifi-cuioss-ui/pom.xml:90-93`, `:182-201`, `:212-215`, `nifi-cuioss-ui/src/main/webapp/index.html:14-15`
+
+The WAR contains the Font Awesome JAR (10.3 MB) and the same files again, unpacked under `webjars/` (7.7 MB, of which 6.8 MB is JavaScript).
+The page uses two style sheets and the fonts, about 0.4 MB.
+Compressed, both copies take 11.5 MB of the 15.7 MB NAR.
+The project's own rule is "A NAR must ship only what it runs" (`pom.xml:137`).
+
+*Consequence:* larger downloads, slower unpacking at every start, and unused JavaScript that is served to browsers and appears in security scans.
+
+*Recommendation:* set the dependency to `provided` and unpack only the style sheets and fonts in use.
+
+[[_bld_118]]
+=== BLD-118 — The comment in `maven.yml` and the release runbook describe a branch-name rule that does not exist
+
+* Severity: MINOR | Category: documentation | Evidence: source
+* Location: `.github/workflows/maven.yml:10-15` against `:16-19`, `.claude/skills/release/SKILL.md:124-126`, `:349-350`
+
+The comment says that a branch with another prefix "silently gets NO build check, which then BLOCKS auto-merge" and names `feature/{asterisk}`, `fix/{asterisk}` and `chore/{asterisk}` as allowed.
+The `push` trigger contains only `main`, `release/{asterisk}` and `dependabot/{asterisk}{asterisk}`, and the `pull_request` trigger builds every pull request to `main`, whatever its branch is called.
+
+*Consequence:* contributors rename branches for no reason, or somebody "repairs" the trigger and starts duplicate builds.
+
+*Recommendation:* use the correct description from `.github/workflows/e2e-tests.yml:4-6` and delete the rule from the runbook.
+
+[[_bld_119]]
+=== BLD-119 — Three diagnostic scripts report a failure whatever the state of the environment
+
+* Severity: MINOR | Category: correctness, dead code | Evidence: source
+* Location: `docker/debug-containers.sh:45-57`, `docker/debug-nar-deployment.sh:10`, `:72`, `docker/maintenance/verify-login.sh:13-14`
+
+* `debug-containers.sh` asks Keycloak for the realm `nifi`; the realms are `oauth_integration_tests` and `other_realm`.
+* `debug-nar-deployment.sh` looks for the deployment directory one level too low and calls the NiFi API without a token, which is always refused.
+* `verify-login.sh` logs in with a user that does not exist in the file it refers to.
+
+*Consequence:* the troubleshooting table (`integration-testing/README.adoc:359`, `:365`) sends users to the first two scripts, and `:199` lists the third.
+They lead the search in the wrong direction on a healthy system.
+
+*Recommendation:* repair `debug-nar-deployment.sh` and delete the other two.
+
+[[_bld_120]]
+=== BLD-120 — The start scripts take the first answer of the web page as readiness, although a sister script documents that this is wrong
+
+* Severity: MINOR | Category: correctness | Evidence: likely (the time between page and API was not measured)
+* Location: `docker/wait-and-start-processors.sh:28`, `:43-46`, against `docker/scripts/wait-for-containers.sh:51-66`
+
+`wait-for-containers.sh` explains that the splash screen answers "long before the REST API and login system are initialized" and waits for `/nifi-api/access/config`.
+`wait-and-start-processors.sh` waits for `/nifi/` and then requests a token exactly once.
+
+*Consequence:* the token request can fail although NiFi is starting normally; the script reports "NiFi failed to start", and NiFi comes up with stopped processors.
+The calls in `docker/scripts/lib-start-processors.sh:38` and `:60` have no time limit, so an API that never answers blocks the script.
+
+*Recommendation:* move the readiness loop into the shared library and use it in both places.
+
+[[_bld_121]]
+=== BLD-121 — The Keycloak image is neither pinned by digest nor watched by Dependabot
+
+* Severity: MINOR | Category: supply chain | Evidence: source
+* Location: `docker/docker-compose.yml:78`, `.github/dependabot.yml:62-71`
+
+The image is `quay.io/keycloak/keycloak:26.2.5`, more than a year old.
+The Dependabot entry `docker` covers the Dockerfile; compose files need the ecosystem `docker-compose`, which is not configured.
+The comment on the existing entry describes exactly this problem for NiFi, which has since been pinned by digest.
+
+*Consequence:* the tests prove compatibility with an old Keycloak and say nothing about the versions users run.
+Known flaws stay unnoticed as well.
+Version 26.2.5 has a critical one, which lets somebody without a login take over accounts through the password reset (CVE-2026-18963, fixed in 26.4.15).
+The test realms do not offer the password reset, so it should not be usable here.
+
+*Recommendation:* add the `docker-compose` ecosystem and pin the digest.
+
+[[_bld_122]]
+=== BLD-122 — The project replaces the enforcer rules of its parent with a shorter copy that lacks seven bans
+
+* Severity: MINOR | Category: build, consistency | Evidence: source
+* Location: `pom.xml:476-570`, `nifi-cuioss-ui/pom.xml:136-141`, `integration-testing/pom.xml:66-70`, `AGENTS.md:69`
+
+NiFi 2.13.0 also bans `junit:junit`, `junit-vintage-engine`, `apache-jsp`, `apache-el`, `hamcrest`, `lz4-java` and `derby`.
+The copy does not, and its comment gives a different reason for its existence.
+`AGENTS.md:69` says "No direct Hamcrest", but two modules declare it, and 12 test classes import it.
+
+*Consequence:* a dependency can bring back a library that NiFi has excluded, and the build stays green.
+
+*Recommendation:* add the missing bans, leave out `hamcrest` with a comment if it stays allowed, and adapt `AGENTS.md`.
+
+[[_bld_123]]
+=== BLD-123 — Twelve of the seventeen environment variables of the NiFi service have no effect, among them the one that seems to forbid anonymous access
+
+* Severity: MINOR | Category: dead configuration, false security | Evidence: source
+* Location: `docker/docker-compose.yml:11-12`, `:16-18`, `:21-27`, `docker/Dockerfile:12-13`
+
+The start scripts of the NiFi 2.13.0 image read a fixed set of names.
+`NIFI_SECURITY_ALLOW_ANONYMOUS_AUTHENTICATION`, `NIFI_WEB_HTTP_PORT`, `NIFI_CLUSTER_PROTOCOL_IS_SECURE`, `NIFI_SECURITY_KEYSTORE` and others are not among them.
+`NIFI_REMOTE_INPUT_SECURE=false` is contradicted by the image, which always writes `true`.
+What really forbids anonymous access is `docker/nifi/conf/nifi.properties:142`.
+
+*Consequence:* whoever changes a value here, or copies the service definition as a template, relies on a setting that does nothing.
+
+*Recommendation:* delete these lines and add one comment that `nifi.properties` is the place for such settings.
+
+[[_bld_124]]
+=== BLD-124 — The documented headed and interactive test runs lack the certificate setting
+
+* Severity: MINOR | Category: correctness | Evidence: source
+* Location: `e-2-e-playwright/package.json:12-13` against `:11`, `e-2-e-playwright/README.adoc:123-127`
+
+`playwright:test`, `test` and `test:no-precheck` set `NODE_EXTRA_CA_CERTS`; `playwright:test:headed` and `playwright:test:ui` do not.
+Token requests run in Node, where the browser option for ignoring certificate errors does not apply.
+
+*Consequence:* a developer who uses the headed mode to look at a failing test gets a different error ("fetch failed") in every test that needs a token.
+
+*Recommendation:* set the variable in one place for all scripts.
+
+[[_bld_125]]
+=== BLD-125 — The build and deployment documents contradict each other and the scripts
+
+* Severity: MINOR | Category: documentation | Evidence: source
+* Location: listed below
+
+* `doc/guides/BuildingGuide.adoc:10-14` lists no Node.js, but the end-to-end module runs `npx` from the search path (`e-2-e-playwright/pom.xml:143`).
+* `doc/guides/BuildingGuide.adoc:51` and `.claude/skills/deploy/SKILL.md:87` ask to stop running containers first; `:72` and `:147` say this is not needed, which is right.
+* `doc/guides/BuildingGuide.adoc:32` names `cui-llm-rules` as the coding standard; `AGENTS.md:49` names other sources.
+* `.claude/skills/deploy/SKILL.md:161` refers to `e-2-e-playwright/scripts/`, which does not exist.
+* The same file shows a client secret for `test_client` (`:173`). The client is public and has none, as `docker/keycloak/oauth_integration_tests-realm.json:40` shows.
+* `docker/docker-compose.yml:45` speaks of "the HTTP nifi service above", which uses HTTPS. `docker/run-and-deploy.sh:25-31` reacts only to an active `nifi-https:` service, which exists only as a comment, so its certificate check never runs.
+* `pom.xml:89-90` says that the end-to-end module is excluded from Sonar; `e-2-e-playwright/pom.xml:27-28` says that it is included.
+
+*Consequence:* readers get different results depending on the document they follow.
+
+*Recommendation:* keep one description of the container workflow in `integration-testing/README.adoc` and refer to it from the others.
+
+== Observations
+
+[[_bld_126]]
+=== BLD-126 — Several files, copies and settings are not used by anything
+
+* Severity: INFO | Category: dead code, duplication | Evidence: source
+
+* `docker/nifi/conf/nifi.properties.backup` is an older copy that is packed into the image. It contains the same test-only encryption key as `nifi.properties`, but without the label "LOCAL TEST ONLY".
+* `docker/maintenance/certificates/` is an identical copy of `docker/certificates/`, and `docker/keycloak/certificates/` holds copies of its certificate and its private key. Nothing reads either directory. `generate-certificates.sh` renews the copy in `keycloak/`, but not the one in `maintenance/`, which would then differ.
+* `setup-credentials.sh` exists twice with identical content, and nothing calls either.
+* `nifi-cuioss-ui/scripts/fix-css-standards.sh` is referenced nowhere.
+* `nifi-cuioss-ui/test-results/.last-run.json` is a committed test result with the status "failed".
+* `pom.xml:82` (`javaVersion`) and `:102` (`jacoco.maven.plugin.version`) have no effect, because NiFi's parent project sets the Java release and the JaCoCo version itself.
+* `pom.xml:326-331` manages the version of `nifi-custom-ui-utils`, which no module uses any more.
+
+[[_bld_127]]
+=== BLD-127 — Small gaps in the protection of the build's own supply chain
+
+* Severity: INFO | Category: hardening | Evidence: source
+* Location: `nifi-cuioss-ui/pom.xml:251`, `e-2-e-playwright/pom.xml:63`, `.mvn/wrapper/maven-wrapper.properties:1-3`, `pom.xml:335-344`
+
+The build uses `npm install`, which may change the lock file, instead of `npm ci`.
+The Maven wrapper has no `distributionSha256Sum`.
+The snapshot repository does not switch off releases, so release versions are requested there too.
+The workflow for automatic merges grants `contents: write` (`dependabot-auto-merge.yml:19`), which the shared workflow does not use any more.
+
+Good measures already reduce the risk: every npm package has an integrity hash, and Dependabot waits one to seven days, depending on the kind of update, before it proposes a new version.
+For security updates it does not wait.
+
+The keys for publishing are a finding of their own; see xref:security-review.adoc#_sec_116[SEC-116].
+
+[[_bld_128]]
+=== BLD-128 — Some kinds of change can be merged without the check one would expect
+
+* Severity: INFO | Category: CI | Evidence: source; the statement about forks is likely
+* Location: `.github/workflows/dependency-review.yml`, `.github/project.yml:20`
+
+* The dependency review runs but is not a required check, so a pull request that adds a library with a known vulnerability can be merged.
+* Sonar is skipped for Dependabot updates, on purpose, and in the merge queue.
+* A pull request from a fork gets no `SONAR_TOKEN`, so its required build check would probably always fail.
+
+[[_bld_129]]
+=== BLD-129 — The Java 25 and 27 builds in CI test only the runtime
+
+* Severity: INFO | Category: CI | Evidence: source
+* Location: `pom.xml:383`, `.github/project.yml:10`
+
+CI passes `-Dmaven.compiler.release=25` or `27`, but the literal `<release>21</release>` takes precedence.
+All three jobs compile for Java 21, which is right for the product, but the parameter suggests more than is tested.
+
+[[_bld_130]]
+=== BLD-130 — Container logs and test reports of `main` are published on public web pages
+
+* Severity: INFO | Category: information disclosure, CI | Evidence: source, executed (log of a build run)
+* Location: `.github/workflows/integration-tests.yml:25-28`, `.github/workflows/e2e-tests.yml:28-32`
+
+After a push to `main`, the reports and the listed container logs are committed to the repository behind the organization's public pages.
+Today they contain only test users and throwaway keys.
+If a test ever uses a real identity provider, its tokens or addresses would become public and stay in the history.
+`integration-testing/README.adoc` should mention this next to the description of the logs.
+
+The publishing step also pushes only once.
+If the integration tests and the end-to-end tests of the same commit publish at the same moment, the second push is rejected and the run turns red.
+This happened on `main` on 26 December with commit `edfca25`, which is newer than the reviewed one but uses the same step: all 206 integration tests had passed, and the run failed anyway.
+Merging is not affected, because the step runs only after a push to `main` or to a tag, or when somebody starts the workflow by hand.
+
+The simplest way out is `deploy-reports: false` in both workflows.
+The reports then stay available as files of the run for seven days, and the test jobs need no token of the release application any more (xref:security-review.adoc#_sec_116[SEC-116]).
+
+== Verified and correct
+
+* All workflows are pinned to a commit, start with read permission only, and grant write access in the job that needs it. None uses `pull_request_target`.
+* Exactly three checks are required for `main`, and all three also run in the merge queue. Only the release application may bypass the rules. It merged 68 of the last 100 pull requests (xref:security-review.adoc#_sec_124[SEC-124]).
+* The JaCoCo rule can fail a build when it runs. In the run for this review, all four modules with production code and execution data met it.
+* Jest thresholds, ESLint and Stylelint run in a normal `verify`, and the thresholds match the documentation.
+* Both npm lock files contain an integrity hash for every package, all from the official registry.
+* The NiFi version is the same in the parent, the property, the base image and the documents, and the NiFi image is pinned by digest.
+* No test archive, certificate, key or credentials file is in either NAR or in the WAR.
+* `flow.json.gz` unpacks to exactly `flow.json`, although nothing checks this automatically.
+* The passwords of the two test realms come from one file, `docker/test-credentials.env`, whose header describes them as credentials for the integration tests. The NiFi login repeats one of them as a hash, which the file mentions.
+* The Java integration test lane collects the logs and stops the containers also when tests fail. It does neither when the containers fail to start, because the build then ends before the cleanup.
+
+== Second review
+
+A second reviewer, who did not know the first review, tried to disprove every finding, the verdict and the list of correct points.
+The text above is the corrected version.
+
+[cols="3,1"]
+|===
+| Result | Findings
+
+| Confirmed as written | 20
+| Confirmed, text corrected | 10
+| Severity changed | 0
+| Refuted | 0
+|===
+
+The most important corrections:
+
+* The recommendations of BLD-101 and BLD-103 would not have been enough: the nested build needs `clean`, and the old volume of the container has to be renewed.
+* BLD-102: the old library wins usually, not always.
+* BLD-107: the wrong message "healthy" needs two running containers.
+* BLD-110: the old title said that nothing is checked in CI, but the Sonar quality gate is.
+
+The security review that followed looked at the same files once more.
+It confirmed BLD-105, BLD-106, BLD-114, BLD-123, BLD-126 and BLD-128, found the judgement "in good order" in the verdict too positive, and moved the point on the publishing keys from BLD-127 to a finding of its own.
+
+Everything that needs a running container was not checked: the behavior of the old volume (BLD-103), a start with an expired certificate (BLD-104), the collision in BLD-112 and the times in BLD-120.

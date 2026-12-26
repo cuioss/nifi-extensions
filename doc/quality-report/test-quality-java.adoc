@@ -1,0 +1,702 @@
+= Test Quality: Java Unit Tests
+:toc: left
+:toclevels: 2
+
+Scope: all Java unit tests of `nifi-cuioss-common`, `nifi-cuioss-processors`, `nifi-cuioss-rest-processors` and `nifi-cuioss-ui`, reviewed at commit `35bcb05`.
+`nifi-cuioss-api` has no tests of its own; its one record is tested in the common module.
+Integration tests, browser tests and Jest tests are covered in xref:test-quality-js-e2e-integration.adoc[the second test report].
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+Baseline: `verify -Pcoverage` ran 1,487 test executions in these four modules without a failure (326, 57, 643 and 461).
+
+== Verdict
+
+Most tests are real tests.
+Of 50 test classes, 8 are strong, 32 are adequate, 6 are weak and 4 only produce coverage.
+Routing, error answers, the evaluation of forwarded headers, the format of the status entries and most of the parsing of routes are protected well.
+
+The gaps are in the wrong place, though: several of the decisions that must *fail safely* have no test at all, and in three groups of security tests most tests look convincing but cannot fail.
+The high coverage figures (above 80 % everywhere) hide this.
+
+== How the tests were tested
+
+Reading a test shows what it intends.
+Whether it would notice a defect can only be shown by a defect.
+So the production code was changed on purpose in a scratch copy, and the unmodified tests were run against it.
+A change that leaves all tests green marks behavior that no unit test protects.
+
+[cols="3,1,1,1"]
+|===
+| Run | Changes | Test executions | Changes noticed
+
+| Common module, changes 1 to 5 below | 5 | 326 | 0
+| Gateway module, changes 9 to 17 and the credential header `x-api-key` | 10 | 643 | 1 (`x-api-key`)
+| Common, processor and gateway module, changes 6 to 8 and 18 to 25 | 11 | 1,026 | 0
+| Gateway module, all input checks removed (path, query, header values) | 3 | 643 | 1 (query)
+| UI module, changes 28 to 39 | 12 | 461 | 0
+| Control group: 10 changes that good tests should notice | 10 | 1,026 and 222 | 10
+|===
+
+All changes of one row were active at the same time, so one change could have hidden another.
+The second review therefore tried all 39 unnoticed changes alone, each against the test classes closest to the changed code, with the same result.
+The control group shows that the method works: role and scope checks, invalid tokens, body and token limits, schema errors, disabled routes, mapped roles, error codes, blocked token addresses and link-local addresses are all protected by a test with a fitting name.
+
+*Unnoticed changes.*
+The last column says whether another test level would probably notice the change.
+It comes from reading those tests, not from running them.
+
+[cols="1,6,4,2,3"]
+|===
+| No. | Change to the production code | Place | Finding | Other level
+
+| 1 | Hosts that cannot be resolved at the start are put on the allow list for the key download, also without the operator's permission | `IssuerConfigurationParser.java:277-279` | TQJ-103 | no
+| 2 | Refresh interval and connection timeout of the key download are ignored | `IssuerConfigurationParser.java:571`, `:580` | TQJ-108 | no
+| 3 | The validator is not closed when the service is disabled | `StandardJwtIssuerConfigService.java:227` | TQJ-108 | no
+| 4 | Every valid token is refused by the controller service | `StandardJwtIssuerConfigService.java:248` | TQJ-102 | integration tests
+| 5 | The parser settings (maximum token size) are not passed to the validator | `StandardJwtIssuerConfigService.java:207-208` | TQJ-102 | no
+| 6 | Groups are not written to the FlowFile | `TokenClaimMapper.java:92` | TQJ-110 | no
+| 7 | One of several required roles is enough | `AuthorizationValidator.java:92-93` | TQJ-104 | no
+| 8 | The JWT processor validates another text than the token of the FlowFile | `MultiIssuerJWTTokenAuthenticator.java:175` | TQJ-102 | integration tests
+| 9 | An unknown `auth-mode` opens the route for everyone | `RouteConfigurationParser.java:190` | TQJ-104 | no
+| 10 | The listening host is ignored, the gateway listens on all interfaces | `JettyServerManager.java:141`, `:157` | TQJ-108 | no
+| 11 | More attachments than the hard limit no longer prevent the start | `RestApiGatewayProcessor.java:429` | TQJ-104 | no
+| 12 | Required roles and scopes of `/health` and `/metrics` are ignored | `RestApiGatewayProcessor.java:470-471`, `:481-482` | TQJ-104 | no
+| 13 | A damaged status entry is no longer answered with 503 | `StatusEndpointHandler.java:112`, `AttachmentsEndpointHandler.java:189` | TQJ-109 | no
+| 14 | The atomic status update is replaced by a plain overwrite | `RequestStatusStore.java:110` | TQJ-109 | no
+| 15 | A token with the right role or scope is refused at the gateway | `GatewayRequestHandler.java:491` | TQJ-104 | one scope in the integration tests, no role
+| 16 | A local request with an invalid token causes an error 500 | `GatewayRequestHandler.java:450-452` | TQJ-104 | no
+| 17 | The warning for `auth-mode=none` together with roles is missing | `RouteConfigurationParser.java:196-197` | TQJ-104 | no
+| 18 | `set-cookie`, `proxy-authorization`, `api-key`, `x-api-token` and `x-auth-token` are written to the FlowFile | `GatewayRequestHandler.java:112-114` | TQJ-110 | no
+| 19 | The lenient preset replaces the strict one | `GatewayRequestHandler.java:204` | TQJ-101 | no
+| 20 | Of a repeated header only the last value counts | `GatewayRequestHandler.java:643` | TQJ-110 | no
+| 21 | A user's route on `/metrics` replaces the built-in endpoint instead of preventing the start | `GatewayRequestHandler.java:209` | TQJ-104 | no
+| 22 | The proxy prefix `/nifi` also cuts `/nifiXyz` | `GatewayRequestHandler.java:621` | TQJ-110 | no
+| 23 | Required roles and scopes of the attachment endpoint are ignored | `RestApiGatewayProcessor.java:457-460` | TQJ-104 | no
+| 24 | Private network addresses count as local | `RequestUtils.java:57` | TQJ-104 | integration tests
+| 25 | The gateway validates another text than the token of the request | `GatewayRequestHandler.java:472` | TQJ-102 | integration tests
+| 26 | The gateway uses the path without checking it | `GatewayRequestHandler.java:516-517` | TQJ-101 | no
+| 27 | The gateway does not check header values | `GatewayRequestHandler.java:541-543` | TQJ-101 | no
+| 28 | The processor identifier is no longer checked by the cui-http pipeline | `ProcessorIdHeaderValidator.java:83-87`, `:102-106` | TQJ-101 | no
+| 29 | The content security policy allows any script | `SecurityHeadersFilter.java:49` | TQJ-106 | no
+| 30 | The key set test sends its request to an internal address and refuses only afterwards | `JwksValidationServlet.java:247-248` | TQJ-103 | no
+| 31 | The first validator is used for every processor | `JwtValidationService.java:143` | TQJ-102 | no
+| 32 | The client secret is not sent to the identity provider | `GatewayProxyServlet.java:755` | TQJ-105 | no
+| 33 | The token request is sent without encoding its values | `GatewayProxyServlet.java:765-766` | TQJ-105 | no
+| 34 | The UI always talks to the gateway without TLS | `GatewayProxyServlet.java:432` | TQJ-105 | integration tests
+| 35 | The request limit trusts the announced length | `GatewayProxyServlet.java:1212-1213`, `JwksValidationServlet.java:715-721`, `JwtVerificationServlet.java:171-176` | TQJ-107 | no
+| 36 | The request goes on after the filter has refused it with 400 | `ProcessorIdValidationFilter.java:97` | TQJ-111 | no
+| 37 | Values are written to the log without removing line breaks | 20 places in three classes | TQJ-106 | no
+| 38 | The path of a key file is no longer checked by the cui-http pipeline | `JwksValidationServlet.java:559` | TQJ-111 | no
+| 39 | The old validator is not closed after a changed configuration | `JwtValidationService.java:173` | TQJ-102 | no
+|===
+
+== Major findings
+
+[[_tqj_101]]
+=== TQJ-101 — The attack tests do not show that the input checks work
+
+* Severity: MAJOR | Category: false feeling of security | Evidence: executed
+* Location: `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/handler/GatewayRequestHandlerTest.java:179-187`, `:741-821`; `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/RestApiGatewayProcessorTest.java:492-549`; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/ComponentInfoServletTest.java:320-334`; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/JwtVerificationServletTest.java:747-765`
+
+Attack databases feed 226 cases into the gateway and into the processor identifier of two UI servlets.
+They look like the strongest part of the suite, and they are the weakest.
+
+[cols="4,1,1,4"]
+|===
+| Group | Cases | Fail without the check | Why the others stay green
+
+| Attacks in the path (`GatewayRequestHandlerTest`) | 47 | 0 | 32 are refused by the Java client or by Jetty; 15 arrive, of which 10 are refused because of the path and 5 because of their query part. Without the checks they get a 404, because `/api/health` plus an attack text matches no route, and the test accepts that too
+| Attacks in a path parameter (`RestApiGatewayProcessorTest`) | 44 | 0 | None arrives; the only assertion stands inside `if (status == 200 && ...)` and never runs
+| Attacks in the query (`GatewayRequestHandlerTest`) | 3 | 3 | These three are real tests
+| Attack values in `RoutePatternTest` | 44 | not applicable | They test the pattern class directly
+| Attacks in `X-Processor-Id` (`ComponentInfoServletTest`) | 44 | 0 | The stand-in throws an exception as soon as the value is accepted, which gives a 500 instead of a 200; the test only wants "not 200"
+| Attacks in `X-Processor-Id` (`JwtVerificationServletTest`) | 44 | 0 | The stand-in throws an `AssertionError`, which also becomes "not 200"
+|===
+
+The 44 attack paths in `GatewayProxyServletTest:1936-1984` show how it can be done: the stand-in behind the check answers 200, and without the check 33 of the 44 cases fail.
+
+The figures were measured, not estimated.
+With all three input checks of the gateway removed, only the three query cases failed, and one test that fails at random (<<_tqj_115,TQJ-115>>).
+With the check of the processor identifier removed completely, all 88 header cases stayed green, while seven simpler tests noticed it.
+Both UI tests also catch every `RuntimeException` of the request, so a case even passes if no request was sent.
+The logs of the baseline build show the message for a refused input (`REST-109`) for 15 of the 47 path attacks and for none of the 44 path parameters.
+
+The comment at `GatewayRequestHandlerTest.java:741-744` says that the query cases check the strict preset.
+They are refused under every preset; with the lenient preset, all tests stay green.
+
+*Consequence:* the input checks can get lost or be weakened, and the build stays green.
+A reader who sees 226 attack cases will assume the opposite.
+
+*Recommendation:* check the reason and not only the status: 400, "Request rejected" in the body, and the message `REST-109` or the counter for HTTP security events.
+Let a case fail when its request did not reach the gateway, and move the cases that Jetty refuses to one small test of their own.
+Add refused header values and one query value that only the strict preset refuses, for example one with 2,000 characters.
+In the UI, let the stand-in record the call and assert that it was not called.
+
+[[_tqj_102]]
+=== TQJ-102 — No unit test lets the controller service accept or refuse a real token
+
+* Severity: MAJOR | Category: missing tests for the central security decision | Evidence: executed
+* Location: `nifi-cuioss-common/src/test/java/de/cuioss/nifi/jwt/config/StandardJwtIssuerConfigServiceTest.java:232-260`; `nifi-cuioss-processors/src/test/java/de/cuioss/nifi/processors/auth/MultiIssuerJWTTokenAuthenticatorExtendedTest.java:219-327`; `nifi-cuioss-processors/src/test/java/de/cuioss/nifi/processors/auth/MultiIssuerJWTTokenAuthenticatorTest.java:333-365`; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/service/JwtValidationServiceTest.java:337-370`, `:473-537`
+
+* The test of the service sends the enabled service exactly one token, the text `not-a-valid-token`.
+With a service that refuses every valid token, all 326 tests of the common module stay green.
+No test of the two processor modules uses the real service, so they cannot notice it either.
+* The "Tampered Token Tests" are 13 of the 20 executions in their class.
+Each of them first tells the stand-in to refuse everything.
+"Should reject token with algorithm 'none' attack" would pass with the text `hello` as well.
+* The "Token Algorithm Validation Tests" contain no algorithm.
+They send unreadable text to a stand-in that refuses everything by default.
+* The stand-in `TestJwtIssuerConfigService` ignores the token it receives.
+The processor and the gateway could validate a completely different text, and no unit test would notice.
+* The UI module has one good positive test with a genuine signature (`JwtValidationServiceTest.java:539-582`).
+Its negative tests use unreadable text.
+"Should throw IllegalStateException when TokenValidator build fails" passes when nothing is thrown, and "Should reuse cached TokenValidator" sends two broken tokens and sees two refusals, with or without a cache.
+
+No suite at any level covers an expired token, a wrong audience, a wrong key for the right issuer, the algorithm `none`, or two configured issuers with one token each.
+What the integration tests cover instead is described in xref:test-quality-js-e2e-integration.adoc[TQF-103 and TQF-104].
+
+*Consequence:* a wrong connection between the settings and the library, or a changed default after an update of the library, reaches production unnoticed.
+The parser tests check audience, client ID and algorithms only on the configuration object, never that the validator enforces them.
+
+*Recommendation:* enable the service with a key file from `InMemoryKeyMaterialHandler.createDefaultJwks()`, which `IssuerConfigurationParserTest` already uses.
+Send it a valid token and the cases above, and check the event type of the exception.
+`JwtTokenTamperingUtil` creates the tampered tokens.
+Let the stand-in record the token it receives.
+
+[[_tqj_103]]
+=== TQJ-103 — Three assertions and three tests on internal addresses cannot fail
+
+* Severity: MAJOR | Category: tests that cannot fail, protection against requests to internal addresses | Evidence: executed
+* Location: `nifi-cuioss-common/src/test/java/de/cuioss/nifi/jwt/config/IssuerConfigurationParserTest.java:698-730`, `:773-807`; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/JwksValidationServletTest.java:344-372`, `:894-935`
+
+*Controller service.*
+Three tests check that a warning is absent, and search for a text that can never appear:
+
+[source,java]
+----
+LogAsserts.assertNoLogMessagePresent(TestLogLevel.WARN,
+        JwtLogMessages.WARN.JWKS_EGRESS_ALLOWED_UNRESOLVED_HOST
+                .format("jwks.does-not-resolve.invalid", "test"));
+----
+
+The production code logs the identifier of the issuer, not the name of the configuration entry.
+The text would contain "for issuer https://idp.example.com" and never "for issuer test".
+The refusal of an address that is known to be internal is tested (`:640-660`).
+The exemption from the address check is not: the other assertions only count the issuer configurations.
+Without the guard `if (!allowPrivate) { return; }`, all tests stay green.
+From then on, every host that cannot be resolved at the start would be exempt from the address checks of the library, although the operator never allowed it.
+Such a host could later point to an internal address.
+
+*UI.*
+The tests for a private address expect `valid=false` and nothing else.
+The servlet checks the address twice, before and after it fetches the key set.
+With the first check ignored, the server really sends the request to the internal address and refuses only the result.
+All 461 tests stay green, because they look only at `valid=false`.
+Two tests in which the address changes notice it when both checks are missing.
+The fall-back "private addresses are not allowed" for a configuration that cannot be read (`JwksValidationServlet.java:407-411`) is never executed either.
+
+*Consequence:* the protection that both classes describe at length in their comments can be lost without a red test.
+
+*Recommendation:* search for the message identifier `JWT-116` instead of the complete text, as `GatewayRequestHandlerTest:1311` does for `REST-122`.
+In a trial, this search noticed change 1.
+For private hosts, a call of `getEgressPolicy().check(...)` on the finished configuration shows whether an exemption was granted.
+For a host that cannot be resolved it shows nothing, so there only the message helps.
+In the UI, start a recording server as target and assert that it received no request.
+
+[[_tqj_104]]
+=== TQJ-104 — Access decisions that must fail safely are never executed by a test
+
+* Severity: MAJOR | Category: missing negative tests, security | Evidence: executed
+* Location: production `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest/config/RouteConfigurationParser.java:181-199`, `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest/handler/GatewayRequestHandler.java:208-215`, `:303-307`, `:443-454`, `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest/RestApiGatewayProcessor.java:423-483`, `nifi-cuioss-common/src/main/java/de/cuioss/nifi/jwt/util/AuthorizationValidator.java:90-97`
+
+The code behaves correctly today.
+No unit test would notice if it stopped doing so:
+
+* An unknown `auth-mode` on a route falls back to `bearer`.
+Changed to `none`, every test stays green (change 9).
+An operator who writes `auth-mode=baerer` would then publish an open route.
+* Two routes with the same path, or a route with the path `/metrics`, prevent the start.
+Without this check, a user's route replaces the built-in endpoint together with its access rules (change 21).
+* *All* required roles must be present.
+The tests use a token with none of the roles, never one with some of them (change 7).
+* A token with the required role is let through at the gateway.
+Unit tests only refuse; no test at any level lets a role pass at the gateway (change 15).
+* The `auth-mode` of the management endpoints.
+With all four endpoints open to everyone, all 95 tests of `RestApiGatewayProcessorTest` stay green, the only unit test class that runs this code.
+Only the integration tests would notice.
+* Required roles and scopes of the management endpoints.
+For health and metrics the tests check only that the properties exist, for status and attachments not even that (changes 12 and 23).
+* A local request with an invalid token counts as anonymous (change 16), and a local request without a token skips the required roles.
+No test combines `local-only` with roles, so neither behavior is fixed anywhere; see xref:code-review-rest-gateway.adoc#_gw_106[GW-106].
+* More attachments than the hard limit prevent the start (change 11).
+An unknown `auth-mode` of a management endpoint does so too; that the parser refuses it is tested (`AuthModeTest`), that the processor then does not start is not.
+* The settings for proxies.
+The class that evaluates forwarded headers is tested well.
+But if the processor trusts every sender without being told to, all 95 tests of `RestApiGatewayProcessorTest` stay green, and no integration test would notice it either (source); see also xref:test-quality-js-e2e-integration.adoc#_tqf_116[TQF-116].
+* `enabled=flase`, and `enabled=false` with a space behind it, leave a route or an issuer active without a message.
+The tests use exactly `true` and `false`.
+
+The messages `REST-116` and `REST-117` and the text "Duplicate handler path" appear in no test.
+
+*Consequence:* the decisions that matter most when an operator makes a mistake are the ones without protection.
+
+*Recommendation:* one parameterized test for unknown and misspelled `auth-mode` values that expects `BEARER` and `REST-116`, and one for an empty value that expects `BEARER`; one test each for `REST-117` and the duplicate path; a token that has one of two required roles; one accepted role; one request without a token for each management endpoint, sent through the processor.
+Decide what `local-only` with required roles should mean and fix it in a table with four cases: no token, invalid token, token without the role, token with the role.
+
+== Minor findings
+
+[[_tqj_105]]
+=== TQJ-105 — What the UI server sends to the gateway and to the identity provider is not checked
+
+* Severity: MINOR | Category: test doubles, missing assertions | Evidence: executed
+* Location: `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/GatewayProxyServletTest.java:203-232`, `:1226-1241`
+
+The three methods that perform HTTP calls are replaced by stand-ins that return prepared answers and record nothing.
+"Should handle blank scope by omitting it from request" checks the status and the token, but not the request.
+Without the client secret, without the encoding of the form values and without TLS, all tests stay green (changes 32 to 34).
+Only the TLS case is noticed by the integration tests (`CustomUIEndpointsIT.java:449-457`).
+The grant `client_credentials` with a secret is not covered through this servlet at any level.
+
+*Consequence:* a client secret with `&` or `+` can arrive damaged, or not at all, and nobody notices before a user does.
+
+*Recommendation:* run the real methods against a `MockWebServer`, as `JwksValidationServletTest` already does, and assert the recorded request, including reserved characters and a trailing slash.
+
+[[_tqj_106]]
+=== TQJ-106 — The content security policy and the log records of the UI are not checked
+
+* Severity: MINOR | Category: missing assertions, security | Evidence: executed
+* Location: `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/SecurityHeadersFilterTest.java:66`; all twelve test classes under `nifi-cuioss-ui/src/test/java`
+
+The policy test looks only for `default-src 'self'`.
+A policy with `script-src * 'unsafe-inline' 'unsafe-eval'` passes (change 29), at the integration level as well (`CustomUIEndpointsIT.java:357` compares the beginning).
+This policy is the second line of defense for the places in the JavaScript code where escaping could be forgotten.
+
+Nine of the twelve classes carry `@EnableTestLogger`, but none contains a single log assertion.
+`LogSanitizer` is tested well on its own; its use is not.
+Without it at 20 places, all tests stay green (change 37).
+
+*Recommendation:* compare the complete policy.
+Extend the existing refusal tests by one `LogAsserts` check each, and use a value with a line break once per place that writes user input.
+
+[[_tqj_107]]
+=== TQJ-107 — Limits are not tested at the limit
+
+* Severity: MINOR | Category: missing boundary cases | Evidence: executed
+* Location: `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/JwksValidationServletTest.java:324-342`, `GatewayProxyServletTest.java:334-351`, `JwtVerificationServletTest.java:157-175` in the same package; `nifi-cuioss-processors/src/test/java/de/cuioss/nifi/processors/auth/MultiIssuerJWTTokenAuthenticatorTest.java:318-330`
+
+* *Request size in the UI.*
+The comment in the test says "the limit must hold even without a trustworthy Content-Length header", but all three tests send the header.
+With a check that trusts it, all tests stay green (change 35), and a chunked request of any size would be read into memory.
+* *Token size in the JWT processor.*
+No token is exactly as long as the limit, so a limit that refuses one byte too early stays unnoticed.
+"Should accept token within max size" expects a refused token and only checks that the error code is not `AUTH-003`.
+* *Request body of the gateway.*
+The tests use 200 bytes against a limit of 10, so a limit that is one byte too small stays unnoticed.
+The limit of a single route is never applied in any test.
+If the gateway ignores it, all tests of `GatewayRequestHandlerTest` and `RestApiGatewayProcessorTest` stay green.
+* *Attachments.*
+At the endpoint, no test has the same minimum and maximum, or a minimum above one.
+If one upload always counts as enough, whatever the minimum says, all 15 tests of `AttachmentsEndpointHandlerTest` stay green.
+
+*Recommendation:* use the pattern "limit, limit plus one" everywhere, and send one chunked request per servlet.
+
+[[_tqj_108]]
+=== TQJ-108 — Listening host, shutdown and key download settings can be ignored without a red test
+
+* Severity: MINOR | Category: tests that cannot fail | Evidence: executed
+* Location: `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/server/JettyServerManagerTest.java:179-210`; `nifi-cuioss-common/src/test/java/de/cuioss/nifi/jwt/config/StandardJwtIssuerConfigServiceTest.java:267-320`; `nifi-cuioss-common/src/test/java/de/cuioss/nifi/jwt/config/IssuerConfigurationParserTest.java:420-525`, `:605-660`
+
+* "Should bind to specified host" binds to `127.0.0.1` and then calls `127.0.0.1`.
+A server on all interfaces answers that call too (change 10).
+If the processor does not pass the setting on to the server, no unit test notices that either.
+An operator who restricts the gateway to `127.0.0.1` would not notice that it is reachable from the network.
+* If the processor ignores its TLS service and starts the server without TLS, all 95 tests of `RestApiGatewayProcessorTest` stay green.
+The integration tests would notice it, because they call the gateway with `https` (source).
+* The tests for disabling the controller service call `onDisabled` on a service that was never enabled.
+Without `validator.close()`, all tests stay green (change 3).
+* "Should wrap exception when onEnabled fails" looks for "Failed to enable".
+NiFi's test runner starts its own message with these words, so the check passes with every exception, wrapped or not.
+* "Should apply valid JWKS refresh interval" checks the number of issuers and not the interval; a valid connection timeout is never set (change 2).
+* All tests for the maximum token size use the old key `Maximum Token Size`.
+The controller service passes `jwt.validation.maximum.token.size`, which no test uses.
+* The refused addresses in the tests leave out link-local addresses such as `169.254.169.254`, `0.0.0.0`, IPv6 `fc00::/7` and the neighbors of the carrier-grade range.
+
+*Recommendation:* compare the values that arrive in the configuration of the library; for this, make `IssuerConfigurationParser.buildHttpJwksLoaderConfig` visible to the test.
+Enable the service before disabling it.
+Start the gateway through the processor with the listening host `127.0.0.1`, and check that it refuses a connection to `::1`.
+In a trial that started only the server class and not the processor, this check noticed change 10.
+Without IPv6 it can never fail, so it should be skipped visibly on such machines.
+
+[[_tqj_109]]
+=== TQJ-109 — A failing cache, damaged entries and concurrent status updates are not tested
+
+* Severity: MINOR | Category: missing negative tests, concurrency | Evidence: executed
+* Location: `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/handler/RequestStatusStoreTest.java:204-246`, `:391-397`; `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/RestApiGatewayProcessorTest.java:1254-1261`
+
+* The handlers for API routes, attachments and status answer 503 when the cache fails.
+None of these branches is ever executed, as the coverage data show.
+The only failing cache in the tests throws an exception type that the handlers do not catch, so the test shows the general 500 answer.
+* No test reads a status entry that cannot be parsed: text that is not JSON or an unknown status (change 13), or a missing or wrong time stamp.
+Today some of them cause a 500; see xref:code-review-rest-gateway.adoc#_gw_126[GW-126].
+* The test for the atomic update checks that the revision in the cache has grown.
+The in-memory cache of the test raises the revision on a plain `put` as well, so the atomic branch can be removed (change 14).
+The retry and the final warning `REST-124` are never executed.
+
+*Recommendation:* add a cache stand-in that throws `IOException`, a parameterized test with damaged entries, and count the calls of `put` and `replace` during an update.
+
+[[_tqj_110]]
+=== TQJ-110 — Rules for headers, prefixes and claims have no test
+
+* Severity: MINOR | Category: missing tests | Evidence: executed
+* Location: production `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest/handler/GatewayRequestHandler.java:112-114`, `:613-645`; `nifi-cuioss-common/src/main/java/de/cuioss/nifi/jwt/util/TokenClaimMapper.java:90-94`
+
+The code comments describe these rules in detail, which makes them look settled:
+
+* Eight header names must never reach a FlowFile.
+The tests cover `authorization`, `cookie` and `x-api-key`, not the other five (change 18).
+* Repeated headers are joined, of repeated parameters the first counts.
+No test sends anything twice (change 20), and if the last parameter counts instead of the first, all tests of `GatewayRequestHandlerTest` and `RestApiGatewayProcessorTest` stay green as well.
+* The prefix `/nifi` must not match `/nifiXyz` (change 22).
+* `groups` is never mapped in a test (change 6), and a missing subject is never tried.
+* The JWT processor's reason for refusing a role is not checked: `AUTH-010`, `AUTHORIZATION_FAILED` and `jwt.authorized=false` appear in no unit test.
+For a missing scope there is no test at all.
+The mapping of library events to error codes is tested for five of 36 failure events.
+* For API routes the token header is tested only when it is missing, empty or refused by the stand-in (`GatewayRequestHandlerTest:457-512`).
+No test sends another scheme, another spelling of `Bearer`, two headers or a token that is too long.
+The probe runs of this review show that the code handles the first three safely.
+
+*Recommendation:* one parameterized test over all eight header names, one for repeated headers and parameters, one for prefix neighbors, and one `@EnumSource` over all events of the library.
+
+[[_tqj_111]]
+=== TQJ-111 — Several tests cannot fail
+
+* Severity: MINOR | Category: tests that cannot fail | Evidence: source; executed for the seven marked rows
+* Location: see the table
+
+[cols="4,6"]
+|===
+| Test | Why it does not prove what its name says
+
+| `ErrorContextTest:349-372`, cycle in the chain of causes | Sets the private field `Throwable.cause` by reflection, which Java 17 and later refuse. The test catches the exception and returns, so it has never tested anything. It stays green even if the code fails at the limit of the chain (executed).
+| `ErrorContextTest:374-394`, limit of 50 causes | Checks only that "Caused by:" appears, which is also true without the limit (executed).
+| `ConfigurationManagerTest:608-628`, "list with null values" | The list contains no null value.
+| `AuthorizationRequirementsTest:281-341`, five tests on comma-separated values | Pass finished sets to the constructor; the parser never runs. Other tests of the class do cover it.
+| `StatusEndpointHandlerTest:455-473`, reserved keys | The entry has already dropped the key `status` before the filter of the handler is reached. Without this filter the test stays green (executed).
+| `RouteConfigurationParserTest:55-67` | The default is also 0, and the promised warning is not checked.
+| `NiFiI18nResolverTest`, nine of 20 tests | Eight check only "not null" or "not empty", one also accepts the untranslated key. "Should log a warning" never looks at the logger.
+| `MultiIssuerJWTTokenAuthenticatorI18nTest:74-86` | Accepts any of four texts, one of them simply "token".
+| `MultiIssuerJWTTokenAuthenticatorTest:289-299`, own size limit | The stand-in refuses every token by default. If the processor ignores its limit, this test stays green (executed).
+| `HttpRequestContainerTest:55` | Never changes the array afterwards, so the protective copy is not tested. Without the copy the test stays green (executed).
+| `JwksValidationServletTest:301-321`, three malicious paths | The values contain literal quotes and name files that do not exist. Without the check of the path pipeline the tests stay green (change 38, executed).
+| `ProcessorIdValidationFilterTest:100-163`, refused identifiers | Check the answer 400, but not that the request stopped. For an illegal value, the servlet behind the filter runs when the `return` is missing, and the tests stay green (change 36, executed).
+| `ProcessorIdValidationFilterAuthTest`, both tests | The purpose is "covering the authenticated user logging branch"; nothing about it is checked.
+| `JwksValidationServletTest:559-574` | Checks only that the path is not null, and its name describes another case.
+| `JwtValidationServiceTest:473-503`, damaged key file | Is named "Should throw IllegalStateException", but also passes if nothing is thrown: the call stands in a `try` without `fail`.
+|===
+
+*Recommendation:* repair or delete them one by one.
+A cycle can be built with `exception1.initCause(exception2)`, without reflection.
+
+[[_tqj_112]]
+=== TQJ-112 — Names promise something the test does not do, and some assertions accept two outcomes
+
+* Severity: MINOR | Category: misleading tests | Evidence: source; executed for the marked row
+* Location: see the table
+
+[cols="4,3,4"]
+|===
+| Test | The name promises | The test does
+
+| `GatewayRequestHandlerTest:578-591` | A successful POST is put into the queue | Sends a GET to `/api/health`; the comment admits it
+| `GatewayRequestHandlerTest:684-715` | "Logging" | Checks no log message
+| `GatewayRequestHandlerTest:1298-1312` | The warning appears once | Sends one request
+| `ManagementEndpointHandlerTest:365-382` | An invalid token is refused if the caller is not local | Sends no token from the local address and expects 200
+| `RestApiGatewayProcessorTest:365-381` | 401 for an invalid token | Sends no token
+| `RestApiGatewayProcessorTest:157-177` | All static properties | Checks 15 of 30
+| `RestApiGatewayProcessorTest:388-405` | JWT claims become attributes | Checks that two attributes exist, not their values
+| `MultiIssuerJWTTokenAuthenticatorTest:420-437` | The processor yields | Does not check it; without the pause it stays green (executed)
+| `TokenClaimMapperTest:54-63` | The subject is missing | Uses a token with a subject
+| `IssuerConfigurationParserTest:662-678` | An address without HTTPS is allowed | Uses an `https://` address
+|===
+
+Two outcomes are accepted by `AttachmentsEndpointHandlerTest:281-282` (400 or 404), `ManagementEndpointHandlerTest:298-307` and `StatusEndpointHandlerTest:329-339` (everything except 200), `AuthorizationValidatorTest:136-137` and `:198-199` (one of two missing entries is enough) and `JwtValidationServiceTest:337-370` (a result or an exception).
+
+*Consequence:* a reader who looks for a missing case finds a test with that name and stops looking.
+The last row of the table hides a real gap: `Require HTTPS for JWKS URLs` cannot be switched off, see xref:code-review-jwt-core.adoc#_core_107[CORE-107].
+
+*Recommendation:* rename the tests or make them do what the name says, and expect one outcome per test.
+
+[[_tqj_113]]
+=== TQJ-113 — Generators are used in few places, and ten classes use them without the required annotation
+
+* Severity: MINOR | Category: use of generators | Evidence: source
+* Location: `AuthorizationValidatorTest`, `TokenClaimMapperTest`, `MultiIssuerJWTTokenAuthenticatorTest`, `MultiIssuerJWTTokenAuthenticatorExtendedTest`, `ManagementEndpointHandlerTest`, `StatusEndpointHandlerTest`, `AttachmentsEndpointHandlerTest`, `GatewayRequestHandlerTest`, `HttpRequestContainerTest`, `JwtVerificationServletTest`
+
+* *Missing annotation.*
+These ten classes generate tokens without `@EnableGeneratorController`.
+When a generated value causes a rare failure, the log does not contain the seed, and the failure cannot be repeated.
+Only `RestApiGatewayProcessorTest`, `RoutePatternTest` and `JwtValidationServiceTest` have the annotation.
+* *Range too small.*
+The generators for path values produce only ASCII letters.
+Query values are not generated at all.
+A generator for printable text would have found xref:code-review-rest-gateway.adoc#_gw_129[GW-129].
+* *Almost none in the UI module.*
+In twelve classes there is one direct generator call and 15 generated tokens in two of them (`JwtVerificationServletTest`, `JwtValidationServiceTest`), against 52 calls of `UUID.randomUUID()`; the gateway module has 40.
+The project's rule for tests forbids `UUID`, because its values cannot be repeated either.
+* *Generated for nothing.*
+`AttachmentsEndpointHandlerTest:67-70` generates a token that no request ever sends.
+
+Most literals are right as they are.
+Header names, error codes, limits, attack texts and configuration keys are the contract, and a generated value would only hide it.
+
+*Recommendation:* add the annotation to the ten classes, use a generator for printable text for path, query and claim values, and introduce one generator for valid identifiers.
+
+[[_tqj_114]]
+=== TQJ-114 — Unit tests depend on the developer's environment and contact the network
+
+* Severity: MINOR | Category: test isolation | Evidence: executed (environment), source (network)
+* Location: `nifi-cuioss-common/src/test/java/de/cuioss/nifi/jwt/config/StandardJwtIssuerConfigServiceTest.java:219-226`; `nifi-cuioss-common/src/test/java/de/cuioss/nifi/jwt/config/IssuerConfigurationParserTest.java`
+
+Two tests enable the service with the address `https://example.com/jwks` and never disable it.
+The library then starts a real download in the background.
+
+`new ConfigurationManager()`, called 29 times in `IssuerConfigurationParserTest`, reads the environment variables `JWT_*` and a file in the working directory.
+`ConfigurationManagerTest:61-66` explains that a test "previously failed on any machine with a JWT_* variable exported" and was changed for this reason.
+This class was not.
+With two such variables, which add an issuer, 29 of its 50 test runs failed.
+Several tests also resolve host names such as `example.com`.
+
+*Recommendation:* in `IssuerConfigurationParserTest`, pass an empty map as the environment.
+`StandardJwtIssuerConfigService` and `JwtValidationService` create the `ConfigurationManager` themselves; give them a method for it that a test can override, as `GatewayProxyServlet.createConfigurationManager()` already is.
+Use a key file instead of an address for the enabled service, and disable it at the end of the test.
+
+[[_tqj_115]]
+=== TQJ-115 — Test servers can be answered by a different program, which causes the known random failures
+
+* Severity: MINOR | Category: unstable tests | Evidence: executed (the clash and three traced failures), likely (the cause of the other failures)
+* Location: 20 places with `connector.setPort(0)` in the gateway module; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/EmbeddedServletTestSupport.java:73-77`; `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/handler/GatewayRequestHandlerTest.java:138-168`
+
+The tests open a server on a free port of all interfaces and call it through `127.0.0.1`.
+On macOS, such a server can be given a port that another program already holds for `127.0.0.1` alone or for IPv4.
+Calls to `127.0.0.1` then reach the other program.
+
+In an experiment, 100 ports were occupied on `127.0.0.1`.
+In 17,500 starts, once through the whole range, a listener on all interfaces was given every one of these 100 ports again, a listener bound to `127.0.0.1` none of them.
+A call to `127.0.0.1` always reached the program that had the port first.
+
+Three failures of this review were traced to the end.
+In the first, the test had received port 59869, which a desktop program was holding.
+In the second, no FlowFile arrived, because another program held the port.
+In the third, the other program took the call and never answered.
+The clients in these tests have no timeout, so the build hung until it was stopped from outside.
+About 40 ports in the dynamic range of 16,384 ports were held by other programs on this machine, so each server start has a chance of roughly 1 in 400.
+This fits the observations: one complete run starts more than 400 servers in the gateway and UI tests.
+
+Other failures of the same kind were not traced, so their cause is likely and not proven.
+`StatusEndpointHandlerTest` failed with "HTTP/1.1 header parser received no bytes".
+`JwksValidationServletTest` received a 405 from an address where its own servlet always answers 200, and a second test failed because the prepared answer was still waiting.
+`ComponentInfoServletTest` received a 200 from an address where its own servlet has to answer 503; repeated with the same code, it passed.
+
+The comment in `GatewayRequestHandlerTest:138-145` explains the message with the negotiation of HTTP/2 and pins the client to HTTP/1.1.
+`StatusEndpointHandlerTest` uses HTTP/1.1 as well, so that explanation does not hold.
+The retry with `Thread.sleep` does not help either: all four attempts go to the same port, and in the second review a test failed after all four.
+Linux was not tested.
+
+*Consequence:* random red builds on developer machines, sometimes a build that hangs, and a retry that can only hide a real defect.
+
+*Recommendation:* call `connector.setHost("127.0.0.1")` in one shared helper for test servers.
+Two classes do not create the connector themselves: `RestApiGatewayProcessorTest` needs the property `rest.gateway.listening.host` with the value `127.0.0.1`, and `JettyServerManagerTest` the variant of `start` with a host.
+The retry can then go.
+Give the test clients a timeout as well.
+
+[[_tqj_116]]
+=== TQJ-116 — Stand-ins describe a NiFi that does not exist
+
+* Severity: MINOR | Category: unrealistic test doubles | Evidence: source, executed (the type in the third point)
+* Location: `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/GatewayProxyServletTest.java:193-196`, `:199`, `:428`, `:605-625`; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/ComponentInfoServletTest.java:61`
+
+* A refused permission is modeled with a `ClusterRequestException`, and the test expects 503.
+NiFi throws `AccessDeniedException`, in a cluster as well, because it checks the permission before it asks the other nodes.
+No servlet catches this exception.
+The user then sees the container's error page with status 500 instead of a clear answer.
+Access is still refused.
+* Two classes return the component type `de.cuioss.nifi.processors.gateway.RestApiGatewayProcessor`.
+The real class is `de.cuioss.nifi.rest.RestApiGatewayProcessor`.
+* All mocks of the NiFi context accept any request.
+The type, scheme and identifier that are passed to NiFi are never checked.
+If the code asks NiFi for the wrong type of component, all tests of `ComponentConfigReaderTest`, `JwksValidationServletTest` and `JwtValidationServiceTest` stay green.
+
+*Recommendation:* let the stand-ins throw `AccessDeniedException`, answer it with a JSON error and status 403, and capture the request that goes to NiFi.
+
+[[_tqj_117]]
+=== TQJ-117 — Some tests assert the wrong behavior
+
+* Severity: MINOR | Category: tests that pin a defect | Evidence: source
+* Location: see the list
+
+* `JwksValidationServletTest:109-129` and `:131-147` expect that a key set without a usable key is valid; see xref:code-review-ui.adoc#_ui_121[UI-121].
+* `ExampleConfigurationYamlTest:146-153` guards the example file "against advertising configuration keys that no production code reads", but only checks whether the keys are *declared*.
+None of the six global keys is read; see xref:code-review-jwt-core.adoc#_core_101[CORE-101].
+* `GatewayRequestHandlerTest:1377-1389` fixes the recorded client address criticized in xref:code-review-rest-gateway.adoc#_gw_115[GW-115].
+* `GatewayProxyServletTest:1282-1298` expects that broken JSON from the identity provider is reported as an error of the client.
+* `AuthorizationRequirementsTest:469-494` fixes that a blank list of required roles means "no check".
+That may be wanted, but it opens access, and the test should say why.
+
+*Consequence:* whoever repairs the defect gets a red test and may take it for a mistake.
+
+*Recommendation:* change the test together with the code, and name the reason where the behavior is wanted.
+
+== Observations
+
+[[_tqj_118]]
+=== TQJ-118 — Unused code, long classes and duplicates
+
+* Severity: INFO | Category: maintainability | Evidence: source
+
+* These methods have tests but no caller in production code: `ConfigurationManager.checkAndReloadConfiguration` (more than 100 lines of tests), `RouteConfiguration.toAuthorizationRequirements`, `GatewaySecurityEvents.reset`, `AuthMode.toValue`, `NiFiI18nResolver.createResolver`.
+A reader concludes from the reload tests that a changed file is picked up while NiFi runs, which does not happen.
+* Four classes only produce coverage: `ProcessingErrorTest`, `TrackingModeTest`, `RestApiAttributesTest` and `ProcessorIdValidationFilterAuthTest`.
+* 19 classes exceed the project's limit of 400 lines.
+The longest are `GatewayProxyServletTest` (2,087), `RestApiGatewayProcessorTest` (1,452) and `GatewayRequestHandlerTest` (1,405).
+* `JwtAuthenticationConfig` refuses a token size of zero or less, and none of its 18 tests tries that.
+Twelve of them check methods that Java generates.
+* `TestJwtIssuerConfigService` exists twice, although the copy in the common module says that both processor modules can reuse it.
+* `ProblemDetailTest:281-319` claims to check "all type URIs" and leaves out the one for conflicts.
+* `test-jwks.json` in the processor module and `DynamicPropertyTestHelper` in the common module are unused.
+
+== Test classes in detail
+
+*Positive*, *negative* and *edge* describe what is covered; a dash means nothing.
+*Generators*: "yes" means used correctly, "annotation" means used without `@EnableGeneratorController`, "missing" means a generator would help, "not needed" means that the values are the contract.
+
+=== nifi-cuioss-common
+
+[cols="3,4,4,4,2,3"]
+|===
+| Test class | Positive | Negative | Edge | Generators | Verdict
+
+| `JwtLogMessagesTest` | every message is well-formed | not needed | identifiers are unique | not needed | adequate
+| `ConfigurationManagerTest` | properties file, YAML, issuer lists, environment, reload | invalid YAML, failed reload keeps the old values, unknown issuer | path without separator, unchanged file; missing: environment against file, YAML that is not a map | not needed | adequate
+| `IssuerConfigurationParserTest` | issuers from UI, file and key file; conflicting sources; exact algorithms | `http`, loopback, private and carrier-grade addresses, malformed address, missing source | size zero and negative, disabled issuer, duplicate algorithms | not needed | adequate, weak for addresses and settings
+| `JwtAuthenticationConfigTest` | accessors, copy of the set | set cannot be changed; size check missing | null set | not needed | weak
+| `StandardJwtIssuerConfigServiceTest` | defaults, enabling publishes the configuration | not enabled, unreadable token, no issuer | repeated disabling of a service that was never enabled | missing | weak
+| `NiFiI18nResolverTest` | exact English texts | missing key, null key, malformed pattern | empty arguments | not needed | adequate, nine tests cannot fail
+| `AuthorizationRequirementsTest` | properties, parsing through the process context | property not set, token not required | spaces, empty, blank | not needed | adequate
+| `AuthorizationValidatorTest` | all roles, all scopes, both | no matching role, some scopes missing, one half missing | null arguments; missing: only some of the roles | annotation | adequate
+| `DynamicPropertyGroupParserTest` | one group, several groups, several prefixes | foreign prefix, no dot, null arguments | dot in the property name | not needed | adequate
+| `ErrorContextTest` | builder, message, causes | null values | cycle and depth without effect | not needed | adequate
+| `ForwardedRequestResolverTest` | allow list, trust-all, scheme, host, port, chain of addresses | foreign prefix, control characters, line breaks, `//host`, backslash, wrong host | repeated headers, chain of trusted proxies only, unknown preset | not needed | strong
+| `ProcessingErrorTest` | builder, getters, `equals` | - | null values | not needed | coverage only
+| `TokenClaimMapperTest` | subject, issuer, expiry, roles, scopes, custom claims | no scope claim, claims not repeated, null token | `scopes` against `scope`; missing: groups, no subject | annotation | adequate
+| `TokenMaskingTest` | long tokens | null, empty, short | exact limit | not needed | strong
+|===
+
+=== nifi-cuioss-processors
+
+[cols="3,4,4,4,2,3"]
+|===
+| Test class | Positive | Negative | Edge | Generators | Verdict
+
+| `MultiIssuerJWTTokenAuthenticatorTest` | routing, own attribute, scopes, metrics interval | missing, blank, invalid and oversized token, missing role | size in bytes, not characters | annotation | adequate
+| `MultiIssuerJWTTokenAuthenticatorExtendedTest` | attributes from generated tokens | tampered tokens, but only against the stand-in | - | annotation | weak
+| `MultiIssuerJWTTokenAuthenticatorI18nTest` | - | one error code, two loose texts | - | not needed | weak
+| `ExampleConfigurationYamlTest` | example loaded by the real loader | unknown keys are reported | stops with an explanation if a `JWT_*` variable is set | not needed | adequate, wrong criterion for global keys
+|===
+
+=== nifi-cuioss-rest-processors
+
+[cols="3,4,4,4,2,3"]
+|===
+| Test class | Positive | Negative | Edge | Generators | Verdict
+
+| `RestApiAttributesTest` | constants not blank | - | - | not needed | coverage only
+| `RestApiGatewayProcessorTest` | GET and POST end to end, attributes, counters, external configuration | no token, tracking without cache, failure relationship, exception in a handler | rollback of counters, eviction on stop, upper and lower case | yes; query values missing | adequate, 44 attack cases check nothing
+| `RestApiLogMessagesTest` | prefix and templates | not needed | unique, within number ranges | not needed | adequate
+| `AuthModeTest` | all modes, case, spaces | unknown, blank, only commas | - | not needed | strong
+| `RouteConfigurationParserTest` | all route properties, defaults | missing path, invalid attachment settings, size and tracking mode; missing: invalid `auth-mode` | empty values, result cannot be changed | not needed | adequate
+| `RouteConfigurationTest` | fields, defaults, flags | null name, null or blank path, negative or swapped limits | limits of zero | not needed | adequate
+| `RoutePatternTest` | one, several and constrained placeholders, literals | malformed templates with reason, paths that do not fit | null path, special characters, 44 attack values | yes | strong
+| `TrackingModeTest` | enum values | invalid value | - | not needed | coverage only
+| `AttachmentsEndpointHandlerTest` | 202, queue, status change, child entry | 404, 400, 405, three kinds of 409, queue full with rollback | hard limit as fall-back | annotation, without effect | adequate; store failures and authorization missing
+| `GatewayRequestHandlerTest` | exact and placeholder routes, proxy prefix, forwarded address, schema | 404, 405, 401, 403, 413, 422, 503, foreign prefix | authentication before the body is read, exact route before placeholder | annotation; query values missing | adequate, attack groups weak
+| `GatewaySecurityEventsTest` | counting, totals | snapshot cannot be changed | new instance | not needed | adequate
+| `HttpRequestContainerTest` | fields, path parameters | maps cannot be changed | null body, null map | annotation | adequate
+| `ManagementEndpointHandlerTest` | Prometheus, JSON, health, valid token | 405, several kinds of 401 without the local exception | - | annotation | adequate
+| `ProblemDetailTest` | serialization, extensions, factories | - | control and special characters | not needed | adequate
+| `RequestStatusEntryTest` | round trips, factories, error parts | reserved keys, objects and arrays dropped; missing: damaged entry | older entries without new fields | not needed | strong
+| `RequestStatusStoreTest` | accept, update, remove, preserved fields | unknown trace ID | empty and null bytes | not needed | adequate, atomic update weak
+| `RequestUtilsTest` | prefix in `Location` and links; forwarded scheme, host and port | nothing accepted, so the real host is used | default port left out; missing: IPv6 | not needed | adequate
+| `StatusEndpointHandlerTest` | status, tracked route, additional fields, error object | 404, 400, malformed error parts with their messages; missing: store failure | truncation, status 99, 100, 599 and 600 | annotation | strong
+| `JettyServerManagerTest` | start, stop, restart, HTTP and real TLS | second start, clean-up after a failed start, HTTP on the TLS port | never started | not needed | adequate, listening host weak
+| `JsonSchemaValidatorTest` | valid body, inline schema, several routes | missing field, wrong type, extra field, unreadable JSON, missing file | spaces before the schema, route without schema; missing: empty body, content after the JSON value, invalid schema | not needed | adequate
+|===
+
+=== nifi-cuioss-ui
+
+[cols="3,4,4,4,2,3"]
+|===
+| Test class | Positive | Negative | Edge | Generators | Verdict
+
+| `JwtValidationServiceTest` | genuine signed token accepted, issuer read from a referenced service | unknown component, no issuer, failed lookup, unreadable token; missing: expired, foreign, wrong audience | empty, blank and null service reference; missing: changed configuration, second processor | one call | weak for validation, strong for the result object
+| `ComponentInfoServletTest` | processor, gateway and service recognized | unknown 404, missing and blank 400, cluster failure 500, no context 503, one traversal value | 44 attack cases that cannot fail | missing | adequate
+| `GatewayProxyServletTest` | configuration, health and metrics, test request, token request, discovery | malicious identifier, path and host not on the list, wrong grant type, invalid JSON, body too large, gateway down | permission read per request, loopback only when configured, equal answers for all upstream states, 44 attack paths, 33 of which fail without the check | missing | adequate: strong on permissions and hosts, weak on what is sent
+| `JwksValidationServletTest` | valid content, address and file, algorithms, base directory | missing fields, invalid JSON, file outside the base, status other than 200, answer too large | address ranges with their neighbors, change of the address after the fetch | missing | adequate: strong on classification, weak on the refusal
+| `JwtVerificationServletTest` | valid answer with claims, roles, decoded parts | bad requests, body too large, 400 and 503, no context, one traversal value | claim types, null values, identifier in the body ignored, 44 attack cases that cannot fail | annotation | adequate
+| `ProcessorIdValidationFilterAuthTest` | request with a user passes | - | - | not needed | coverage only
+| `ProcessorIdValidationFilterTest` | valid UUID, clean other identifier | missing, blank, three illegal values, other header alone | both headers present; missing: long value, control characters | missing | adequate
+| `ProxyContextPathServletTest` | listed prefix, fall-back header, precedence | unlisted prefix, `//host`, backslash | trailing slash, slash only, nothing configured | not needed | strong
+| `SecurityHeadersFilterTest` | headers present, request continues | - | - | not needed | weak
+| `ComponentConfigReaderRestTest` | properties of processor and service, credentials from header or cookie | 404, 500, invalid JSON, wrong value type, missing parts | only the listed cookie forwarded, blank cookie, empty list | missing | adequate
+| `ComponentConfigReaderTest` | processor found, fall-back to the service, properties | null, empty, blank, not a UUID, both lookups fail | null and empty property maps | missing | adequate
+| `LogSanitizerTest` | clean address unchanged | every control character replaced | null, empty, characters outside ASCII | not needed | strong
+|===
+
+== Verified and correct
+
+These tests check what they claim, and the production code behaves accordingly:
+
+* A client without a token gets 401 before its body is read (`GatewayRequestHandlerTest:421-454`).
+* Missing, invalid and empty tokens lead to 401, missing roles and scopes to 403, each with its counter (`GatewayRequestHandlerTest:461-544`).
+* 404 and 405 come with the right counter, 405 also with an `Allow` header, and a full queue leads to 503 (`GatewayRequestHandlerTest:192-220`, `:599-642`).
+* The proxy prefix and the forwarded client address are accepted only if configured (`GatewayRequestHandlerTest:1150-1232`, `:1377-1403`).
+* A tracked route without a cache service makes the processor invalid, also if the route comes from the file (`RestApiGatewayProcessorTest:230-262`, `:807-825`).
+* Counters are increased by the difference and are not lost after a rollback (`RestApiGatewayProcessorTest:853-1103`).
+* An unexpected exception in a handler leads to a 500 with a problem document, not to Jetty's error page (`RestApiGatewayProcessorTest:1426-1450`).
+* TLS is tested with a real connection (`JettyServerManagerTest:217-239`).
+* The list of algorithms is exact, without `HS256` (`IssuerConfigurationParserTest:809-826`), and a service without any issuer cannot be enabled (`StandardJwtIssuerConfigServiceTest:283-301`).
+* The size limit of the JWT processor counts bytes, not characters (`MultiIssuerJWTTokenAuthenticatorTest:301-316`).
+* If the queue is full, no status entry is left behind, and the refused attachment does not count towards the maximum (`AttachmentsEndpointHandlerTest:193-214`, `:369-416`).
+* The caller's permission is read again on every request to the gateway proxy, and a refused second caller gets no answer of the gateway (`GatewayProxyServletTest:579-625`).
+* Token requests go only to hosts of configured issuers (`GatewayProxyServletTest:1150-1203`; the port and protocol are not compared, see xref:code-review-ui.adoc#_ui_119[UI-119]).
+* Only NiFi's authentication cookie is forwarded (`ComponentConfigReaderRestTest:488-541`).
+* There is no disabled test and no forbidden mocking framework.
+EasyMock is used only where the project allows it.
+
+== Second review
+
+A second reviewer, who did not know the first review, tried to disprove every finding, the verdict, the tables and the list of correct points.
+The reviewer repeated all 39 unnoticed changes one by one, and tried twelve further ones.
+At the end, twelve more changes were tried for statements that had only been read until then (TQJ-107, TQJ-110, TQJ-111, TQJ-112 and TQJ-116).
+They confirmed these statements.
+None of these later changes is part of the numbers above.
+The text above is the corrected version.
+
+[cols="3,1"]
+|===
+| Result | Findings
+
+| Confirmed as written | 6
+| Confirmed, text corrected | 12
+| Severity changed | 0
+| Refuted | 0
+|===
+
+The most important corrections:
+
+* All management endpoints can be opened to everyone without a red unit test. This was missing in TQJ-104.
+* Two more random failures were traced to other programs, and one of them made the build hang. The retry does not hide such a clash, it does not help at all (TQJ-115).
+* One of the tests with attack paths does work and shows how the others could be repaired (TQJ-101).
+* Two recommendations would not have worked as written: the test for an empty `auth-mode` (TQJ-104), and the check of the exemption for hosts that cannot be resolved (TQJ-103).
+
+The integration and browser tests were only read, not run, so the column "Other level" rests on reading.
+The behavior of the ports was not tried on Linux.

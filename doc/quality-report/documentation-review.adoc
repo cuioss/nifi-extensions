@@ -1,0 +1,995 @@
+= Documentation Review
+:toc: left
+:toclevels: 2
+
+Scope: all 34 AsciiDoc documents, 16 diagrams and ten screenshots of the repository, `AGENTS.md`, and the Javadoc and comments in the main code of the five Java modules, reviewed at commit `35bcb05`.
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+Every statement about behavior was compared with the code.
+The documented examples for issuers, algorithms, status updates and attachments were also executed against the real classes in a scratch copy.
+
+Short names used below:
+
+* *JWT guide* is `doc/guides/MultiIssuerJWTTokenAuthenticatorGuide.adoc`, *walkthrough* is `doc/guides/IssuerConfigPropertiesGuide.adoc`.
+Other documents appear without their folder if the name is unique.
+* *ICP* is `IssuerConfigurationParser`, *CS* is `StandardJwtIssuerConfigService`, *MIA* is `MultiIssuerJWTTokenAuthenticator`, *RGP* is `RestApiGatewayProcessor` and *GRH* is `GatewayRequestHandler`.
+
+== Verdict
+
+*Reference documents: good.*
+All 30 properties of the gateway, all 14 keys of a route, all ten problem types and the matching order of the routes are described with the right names and defaults.
+Every link, anchor and image resolves.
+
+*Guides: not reliable enough for a first installation.*
+Whoever follows the quick start word by word ends with a service that cannot be enabled.
+Two guides recommend a tab that saves issuers in the wrong place.
+The documented way to update the status of a request replaces the status with the client's request body.
+
+*Security: the decisive facts are missing.*
+No document warns that behind a proxy on the same host every client counts as local, that an issuer without `audience` accepts tokens for any recipient, that every configured issuer can grant every role (xref:security-review.adoc#_sec_101[SEC-101]), or that the gateway accepts tokens over plain HTTP by default.
+
+Four statements promise something that does not exist:
+
+* a time limit for attachments (<<_doc_105,DOC-105>>),
+* metric names on which alerts would stay silent forever (<<_doc_107,DOC-107>>),
+* a login for "any remote caller" (<<_doc_104,DOC-104>>),
+* a check of the audience without any condition (<<_doc_106,DOC-106>>).
+
+*Structure: right in principle, with too many copies.*
+The split into guides, architecture and reference works.
+There is no page on security, and facts such as the order of checks, the error table and the status answer exist several times in different versions; see <<_doc_126,DOC-126>>.
+
+*Javadoc: precise in the details, weak at the borders.*
+Comments that explain difficult code are mostly exact.
+The contract of the service interface leaves out two exceptions, although the authenticator depends on one of them, and the annotations that NiFi shows to its users are incomplete.
+
+One cause stands behind most findings: nothing checks the documents below `doc/`.
+No test reads their examples, and no build step compares names in the text with names in the code.
+The one test of this kind, for the example file in YAML, uses the wrong criterion (xref:code-review-jwt-core.adoc#_core_101[CORE-101]).
+
+== Major findings
+
+[[_doc_101]]
+=== DOC-101 — Whoever follows the quick start gets a service that cannot be enabled
+
+* Severity: MAJOR | Category: correctness, completeness | Evidence: executed
+* Location: `QuickStart.adoc:24-42`; JWT guide `:43-61`, `:130-142`; walkthrough `:165-168`
+
+The quick start and both lists in the JWT guide leave out `issuer.<name>.issuer`.
+The short list at the end of the walkthrough leaves it out too, although the same guide calls it required (`:81`).
+The property is indeed required, as `configuration.adoc:73-75` says as well.
+Without it the parser skips the issuer (ICP `:192-195`, `:318-331`), no issuer is left, and the service refuses to start (CS `:203-215`).
+
+[cols="3,2"]
+|===
+| Values from the documents | Result
+
+| Quick start, with or without the optional audience | Properties "valid", enabling fails
+| Three issuers of the JWT guide | Properties "valid", enabling fails, none of the three can be used
+| Quick start plus `issuer.1.issuer` | Service enabled
+|===
+
+NiFi repeats a failed attempt without end, so the service stays in the state "Enabling" and the gateway that refers to it stays invalid.
+The message in NiFi says only that at least one issuer must be provided, although the user has just entered one.
+The missing property is named only in the log (JWT-102).
+
+Further steps are missing:
+
+* The JWT guide never says that the controller service has to be created and selected.
+It says that the defaults "work for the most common case" (JWT guide `:38`), but the required reference to the service has no default (`JwtProcessorConstants.java:76-82`).
+* No guide says that the service has to be enabled after it was configured.
+The walkthrough says only "Apply the configuration changes" (`:97-98`).
+* No guide says that key addresses with `http://` or in a private network are refused (ICP `:452-475`).
+Both are usual in a first test.
+With the pattern of the walkthrough and the host `10.0.0.5`, enabling failed; with "allow private network addresses" it worked.
+
+*Consequence:* the first contact with the project fails, and neither the guide nor the message in NiFi names the reason.
+
+*Recommendation:* add the required property to all examples, add the step "enable the service", and name both restrictions together with the setting that lifts them.
+Keep the examples in files that a test loads into the real service, and include them in the documents, so that they cannot drift again.
+
+[[_doc_102]]
+=== DOC-102 — Two guides recommend the tab that saves issuers where nobody reads them
+
+* Severity: MAJOR | Category: correctness | Evidence: source (documents), executed (behavior, see UI-101)
+* Location: JWT guide `:37-43`, `:219`; walkthrough `:51-73`, `:77`, `:127`, `:162-164`
+
+Both guides lead first to the "Configuration" tab of the authenticator and offer properties on the controller service only as an alternative.
+This tab stores the issuers on the processor.
+The processor ignores them and becomes invalid; see xref:code-review-ui.adoc#_ui_101[UI-101].
+
+The page hides the reason.
+As long as no controller service is selected, its "Token Verification" tab uses the properties of the processor (`JwtValidationService.java:192-207`).
+It can then report a token as valid with a configuration that no flow uses.
+
+*Recommendation:* until UI-101 is fixed, describe only the ways that work: the properties dialog of the controller service, or the "Issuer Configuration" tab of the gateway while the service is disabled.
+
+[[_doc_103]]
+=== DOC-103 — The documented way to update a status stores the client's request body as the status
+
+* Severity: MAJOR | Category: correctness, security | Evidence: executed
+* Location: `request-tracking-api.adoc:206-245`; `AttachmentMergeGuide.adoc:167-173`
+
+Both documents tell flow developers to use `UpdateAttribute`, then `PutDistributedMapCache`.
+The reference also names a property "Cache Entry Value", which does not exist.
+`PutDistributedMapCache` always stores the *content* of the FlowFile, `UpdateAttribute` does not change the content, and the content is still the body that the client sent (RGP `:570-573`).
+
+[cols="2,3"]
+|===
+| Body sent by the client | What happens to the request
+
+| Anything that is not a complete status entry | `/status` and uploads for the request answer 503 (with NiFi's own cache client)
+| No body | Nothing is stored; the FlowFile leaves `PutDistributedMapCache` on `failure`
+| A JSON object with the fields of a status entry | The client decides what `/status` reports: the status, the error text and the allowed number of attachments
+|===
+
+The template for the entry has two more faults:
+
+* NiFi refuses the expression for the time (`request-tracking-api.adoc:231`) because of the doubled quotation marks.
+`${now():format("yyyy-MM-dd'T'HH:mm:ss'Z'",'UTC')}` works.
+* It leaves out `parentTraceId`, `routeName` and both attachment counts.
+The maximum is then 0, and every later upload is answered with 409 "Parent request does not accept attachments" (`RequestStatusEntry.java:198-199`, `AttachmentsEndpointHandler.java:207-212`).
+
+The test environment contains a chain that works: `FetchDistributedMapCache`, `ReplaceText`, `PutDistributedMapCache`.
+It replaces the content of the FlowFile, so the original body has to be kept elsewhere.
+No document says so.
+
+*Consequence:* request tracking breaks for everyone who builds the flow as documented.
+In the last case of the table, a client can show itself or others a false result.
+
+*Recommendation:* describe the chain of the test environment with all fields, and say what happens to the content.
+A small processor or service method for status updates would remove this trap for good.
+
+[[_doc_104]]
+=== DOC-104 — No document warns that every client counts as local behind a proxy on the same host
+
+* Severity: MAJOR | Category: security, completeness | Evidence: source (documents), executed (behavior, see GW-105)
+* Location: `gateway.adoc:126-135`; `metrics-api.adoc:179-185`; `configuration.adoc:191-204`, `:312-430`, `:472`; `utils.js:440`
+
+`local-only` lets every request from the loopback address pass without a token, and `local-only,bearer` is the default of all management endpoints.
+A reverse proxy or sidecar on the same host connects from the loopback address, so its requests are local, whoever sent them; see xref:code-review-rest-gateway.adoc#_gw_105[GW-105].
+
+One document even promises the opposite: the default still requires "Bearer authentication for any remote caller" (`metrics-api.adoc:183-185`).
+Behind such a proxy this is false.
+The chapter on reverse proxies would be the place for a warning, but it calls the forwarding settings "secure by default" (`configuration.adoc:323`) and does not mention `local-only`.
+
+*Consequence:* an operator whose proxy forwards all paths opens metrics, status and attachments, and every route with `local-only`, without any hint.
+
+*Recommendation:* put a warning next to every description of `local-only` and into the chapter on reverse proxies, and describe the safe setup.
+The proxy should forward only the paths that clients need, and `/status`, `/attachments` and all routes should use `bearer`.
+A rule that blocks `/metrics` is not enough, because the gateway also accepts other spellings of a path; see xref:security-review.adoc#_sec_129[SEC-129].
+`/metrics` has to stay open for local requests, because the "Metrics" tab of the UI sends no token (`GatewayProxyServlet.java:465-486`).
+
+[[_doc_105]]
+=== DOC-105 — Four places promise that uploads end after a time limit
+
+* Severity: MAJOR | Category: correctness | Evidence: executed (late upload, expressions), source (the documented setup)
+* Location: `attachments-api.adoc:118-120`; `README.adoc:51`; `configuration.adoc:479`; `utils.js:431`; setup in `AttachmentMergeGuide.adoc:134-157`, `:165`, `:185`, `:206`; `tracking-modes.svg:81-110`
+
+Three documents and the help text of the UI say that `attachments-timeout` closes the window for uploads.
+The gateway only copies the value into a FlowFile attribute (RGP `:437-438`, `:550-558`).
+Whether an upload is accepted depends on the stored status alone (`AttachmentsEndpointHandler.java:226-229`); see xref:code-review-rest-gateway.adoc#_gw_125[GW-125].
+
+The flow is supposed to do the rest, but the documented setup cannot:
+
+* The `Wait` processor cannot read this attribute.
+Its "Expiration Duration" accepts no FlowFile attributes (NiFi 2.13.0, `Wait.java:172-179`).
+A comment in the test environment says so (`cui-nifi-extensions.properties:69-78`), and its flow waits 30 seconds although the route says 60.
+* The function `ifEmpty` in the documented expressions does not exist.
+NiFi refuses them; `replaceEmpty` works.
+* The properties are called "Release Signal Identifier" and "Signal Counter Delta", not "Signal ID" and "Counter Delta".
+* The setup leaves out the chain that writes the new status after the time has run out, although a later section refers to it.
+The guide says in one place that the flow never updates the status (`AttachmentMergeGuide.adoc:165`), in another that it does (`AttachmentMergeGuide.adoc:206`).
+
+The diagram `tracking-modes.svg` shows "409 (window closed)" directly after the status `PROCESSED`.
+In fact this status keeps the window open, as the guide says correctly (`AttachmentMergeGuide.adoc:84-88`, `:113-115`).
+
+Smaller faults of `AttachmentMergeGuide.adoc`: the variable `$TRACE_ID` in its examples is never set (`:56`, `:66`, `:80`, `:92`), and the title promises a merge that takes place nowhere.
+
+*Consequence:* the operator relies on a limit that nobody enforces, and a flow built from the guide is invalid.
+
+*Recommendation:* first decide in GW-125 who enforces the limit.
+Until then, say plainly that the gateway does not, and replace the setup table by the values of the working test flow.
+That flow does not close the window either, because its last step writes `PROCESSED`.
+A flow that wants the limit has to write `PROCESSING`.
+
+[[_doc_106]]
+=== DOC-106 — No document says that an issuer without `audience` accepts tokens for any recipient
+
+* Severity: MAJOR | Category: security, completeness | Evidence: source (documents), executed (behavior, see CORE-104)
+* Location: `jwt-processor.adoc:13`; `configuration.adoc:69-71`, `:614-618`; `QuickStart.adoc:34-42`; JWT guide `:53-61`; walkthrough `:71`, `:85`; `utils.js:438`
+
+`jwt-processor.adoc` promises without condition: "Validate signature, expiry, issuer, and audience".
+The guides call the property optional and stop there, and the reference does not even say that.
+Only the help text of the UI gives a hint: "When set, tokens without a matching audience are rejected" (`utils.js:438`).
+Without it the audience check is switched off (ICP `:217-222`); see xref:code-review-jwt-core.adoc#_core_104[CORE-104].
+
+*Consequence:* with a shared identity provider, a token issued for any other application of the company is accepted.
+No document says this in plain words.
+
+*Recommendation:* name the consequence wherever the property appears, and make the audience part of every example.
+
+[[_doc_107]]
+=== DOC-107 — Four documented metric names do not exist
+
+* Severity: MAJOR | Category: correctness | Evidence: executed (names), source (number of event types)
+* Location: `metrics-api.adoc:79`, `:83`, `:87`, `:93`, `:132-137`, `:162-163`, `:170-173`, `:228-245`; `gateway.adoc:349-362`, `:384-388`, `:402-403`; `RestApiGatewayConstants.java:387`, `:394`
+
+[cols="2,3"]
+|===
+| Documented | Real
+
+| `valid_tokens` | `access_token_created`, counted for every accepted token. `access_token_cache_hit` is counted in addition, so the two must not be added.
+| `invalid_tokens` | Among the token counters there is no such total, only one per cause, for example `signature_validation_failed` or `token_expired`. The total of the gateway is `gateway.events.auth_failed`.
+| `path_traversal` | `path_traversal_detected`
+| `sanitized_path` | Nothing comparable: a bad path is refused, not sanitized.
+| "Exactly nine event types" | Ten. `HANDLER_ERROR` is missing (`GatewaySecurityEvents.java:47-68`).
+|===
+
+Test with the real token check: a valid token sent twice, an expired one and a changed one gave `access_token_created` 2, `access_token_cache_hit` 1, `token_expired` 1 and `signature_validation_failed` 1.
+`valid_tokens` and `invalid_tokens` did not exist.
+In a second test, a path with a plain `..` raised `path_traversal_detected`, and neither `path_traversal` nor `sanitized_path` appeared.
+
+The page calls the documented names "the contract for any external dashboard or alert".
+It also says that the metrics page of the UI reads the lower-case names.
+For the nine gateway events the page looks for upper-case names, so these tiles always show zero; see xref:code-review-ui.adoc#_ui_131[UI-131].
+
+*Consequence:* an alert on `gateway.token.invalid_tokens` or `gateway.http.security.path_traversal` never fires.
+The missing series looks like a quiet system.
+Even the right name shows only a part of the attempts.
+Paths with a plain `..` and attacks in the query are counted, but Jetty itself refuses paths with encoded dots or separators, such as `..%2f`, before the gateway sees them, and nothing counts them (executed).
+
+*Recommendation:* generate the list of names from the enumerations, or let a test compare the page with them.
+
+== Minor findings: documents
+
+[[_doc_108]]
+=== DOC-108 — The architecture page describes the answer of `/status` differently from the code
+
+* Severity: MINOR | Category: correctness, duplication | Evidence: source
+* Location: `gateway.adoc:229-253`
+
+The page describes the stored entry instead of the answer.
+It says that errors appear as six flat keys, "not as a nested `error` object", and that the answer contains the attachment counts and the route name.
+The code does the opposite: it writes a nested `error` object and leaves the other three fields out (`StatusEndpointHandler.java:130-142`).
+
+The page also says that `error` is not a reserved name and is passed through.
+The code drops such a field (`StatusEndpointHandler.java:62-64`, `:247-252`).
+
+`request-tracking-api.adoc:103-139` has the correct description of the answer.
+
+*Recommendation:* delete the sentences about the fixed fields (`gateway.adoc:231-237`) and link to the correct page.
+Keep the rules for additional fields, because they are described nowhere else, and correct the sentence about `error`.
+
+[[_doc_109]]
+=== DOC-109 — No document warns that the gateway accepts tokens in clear text by default
+
+* Severity: MINOR | Category: security, completeness | Evidence: source
+* Location: `configuration.adoc:156-174`; `QuickStart.adoc:55-68`, `:184`; `api-gateway-pattern.svg:8`, `:34`; `gateway.adoc:105`
+
+Without an SSL service the gateway listens on all interfaces with plain HTTP; see xref:code-review-rest-gateway.adoc#_gw_119[GW-119].
+The quick start mentions the SSL service as "optional", and its test command sends the token to `http://`.
+One diagram labels the request of the client "HTTPS request", the other "HTTP".
+
+*Recommendation:* one clear sentence in the quick start and in the reference: without an SSL service, tokens and data travel unprotected.
+
+[[_doc_110]]
+=== DOC-110 — Steps in the guides that do not match NiFi or leave something out
+
+* Severity: MINOR | Category: correctness, completeness | Evidence: source
+* Location: see the table
+
+[cols="2,3"]
+|===
+| Place | What a user finds
+
+| `QuickStart.adoc:24` | The list of services contains `StandardJwtIssuerConfigService`, not `JwtIssuerConfigService`.
+| `QuickStart.adoc:73`; JWT guide `:37-39`; walkthrough `:29`, `:53` | "Configure" opens the properties dialog. The custom page opens with "Advanced", as the tests of this repository do it (`e-2-e-playwright/utils/processor.js:378-430`).
+| Walkthrough `:35-38` | "Scheduling strategy" and "run schedule" are in the tab "Scheduling", not in "Settings".
+| `QuickStart.adoc:152-162` | Relationships of new routes appear only after the processor was started once, so they cannot be connected before the first start; see xref:code-review-rest-gateway.adoc#_gw_101[GW-101].
+| `QuickStart.adoc:181` | The command requests a token with `client_credentials`, but sends no client ID and no secret.
+| `QuickStart.adoc:191` | "Manage JWT issuer settings directly" is possible only while the service is disabled; see xref:code-review-ui.adoc#_ui_114[UI-114].
+| Walkthrough `:142` | "Try restarting the processor" does not load issuers again. The controller service has to be disabled and enabled.
+| `request-tracking-api.adoc:348-371`, `:402`; `AttachmentMergeGuide.adoc:126-127` | Services called `DistributedMapCacheServer` and `DistributedMapCacheClientService` do not exist in NiFi 2.13.0. They are called `MapCacheServer` and `MapCacheClientService`, so a search for the documented name finds nothing. The test flow hides this, because it gives the old names to the new services.
+|===
+
+*Recommendation:* walk through each guide once with a fresh NiFi and correct what does not match.
+
+[[_doc_111]]
+=== DOC-111 — Names of form sections and pictures of the UI are out of date
+
+* Severity: MINOR | Category: consistency | Evidence: source
+* Location: `QuickStart.adoc:87-148`, `:195-197`; `nifi-cuioss-ui/README.adoc:3`, `:14-35`; the ten pictures in `doc/guides`
+
+* The quick start describes the sections Basic, Authorization, Advanced and Tracking, with the authentication mode under Basic.
+The form has Basic, Authentication, Tracking and Advanced, with the authentication mode under Authentication (`rest-endpoint-config.js:1502-1506`).
+* The labels are "Min Attachments", "Max Attachments" and "Attachment Timeout" (`utils.js:195-197`), not "Attachments Min/Max Count" and "Attachments Timeout".
+The tab of the gateway is called "Gateway Token Verification" (`utils.js:335`).
+* The README of the UI module names the four tabs of the authenticator, but not the six tabs of the gateway.
+Its table of classes lacks `SecurityHeadersFilter`.
+* All ten pictures were last changed on 19 March 2026 or earlier.
+Seven of them still show the tab "Token Verification" on the page of the gateway; it has been called "Gateway Token Verification" since 17 June 2026.
+The only picture of an answer in the tester (`ui-gateway-endpoint-tester-response.png`) shows a 404 for a disabled route.
+The picture of the "Configuration" tab (`ui-configuration-tab.png`) shows an unsaved form with sample values.
+The picture of the route editor (`ui-gateway-route-editor.png`) ends after the field "Methods", so three of the four sections cannot be seen.
+
+*Recommendation:* take the pictures again with useful content, and add their update to the release steps.
+
+[[_doc_112]]
+=== DOC-112 — The order of the checks is described in several places, mostly wrong
+
+* Severity: MINOR | Category: correctness, duplication | Evidence: source
+* Location: `gateway.adoc:13-19`; `api-gateway-pattern.svg:52-59`; `GatewayRequestHandler.java:52-55`; `EndpointHandler.java:32-34`, `:86-88`; also `metrics-api.adoc:42`
+
+These places put the check of the HTTP method before the authentication.
+The diagram goes further and also puts the size check of the body before it.
+That the body is read only after the authentication is a protection, and `gateway.adoc:16` describes it correctly.
+`metrics-api.adoc:42` promises 405 for every other method, although a remote client without a token gets 401 first.
+The code does it in this order: clean the input, find the route (404), authenticate (401), check the method (405), check roles and scopes (403), read the body (413), run the handler (GRH `:241-327`).
+A comment in the code explains why the method comes after the authentication (GRH `:285-290`).
+
+*Recommendation:* keep the order in one place and link to it.
+
+[[_doc_113]]
+=== DOC-113 — How the authentication modes combine is described wrongly or not at all
+
+* Severity: MINOR | Category: correctness, ambiguity | Evidence: source
+* Location: `gateway.adoc:126-128`; `AuthMode.java:30-31`, `:42`; `configuration.adoc:208`, `:472`; `attachments-api.adoc:147`, `:151`; `QuickStart.adoc:171`
+
+* `local-only` alone does not mean "remote requests require JWT Bearer auth".
+A remote request is always refused, also with a valid token.
+Only `local-only,bearer` behaves as described, and this combination is the default of the management endpoints.
+* `none` wins over every other mode (GRH `:414-416`).
+No document says so, and the UI allows the combination.
+* That the modes of a route can be combined is not said in the table of route keys (`configuration.adoc:472`).
+* Twelve rows in three documents say that required roles and scopes are only checked when the mode includes `bearer` (`configuration.adoc:208-273`, `attachments-api.adoc:147`, `:151`, `metrics-api.adoc:193-194`).
+In fact a local request without a token is never checked, and a local request with a valid token is checked also with `local-only` alone; see xref:code-review-rest-gateway.adoc#_gw_106[GW-106].
+* The quick start suggests an empty token field "to test unauthenticated access".
+The tester sends from the local host, so its result says nothing about a real client; see xref:code-review-ui.adoc#_ui_134[UI-134].
+
+*Recommendation:* one table with all useful combinations, and for each the result for: local without token, local with token, remote without token, remote with token.
+
+[[_doc_114]]
+=== DOC-114 — Documents and comments mention rate limits that do not exist
+
+* Severity: MINOR | Category: false security claim | Evidence: source
+* Location: `gateway.adoc:13`; `configuration.adoc:298`, `:330-331`, `:414-416`; `metrics-api.adoc:113`; `RestApiGatewayConstants.java:338`; `SanitizedRequest.java:43`
+
+The texts speak of "rate-limit" decisions and log entries that use the address of the client.
+There is no rate limit in the gateway.
+There is one queue for all routes, and nothing counts requests per client.
+
+*Recommendation:* remove the words.
+If a limit is wanted, one queue per route would help most; see xref:code-review-rest-gateway.adoc#_gw_134[GW-134].
+
+[[_doc_115]]
+=== DOC-115 — The error reference differs from the real answers and lacks causes
+
+* Severity: MINOR | Category: correctness, completeness, duplication | Evidence: executed (answers), source
+* Location: `error-reference.adoc:9`, `:57`, `:67`, `:109-113`; `gateway.adoc:21`, `:328-344`; `attachments-api.adoc:66-89`; `request-tracking-api.adoc:148`, `:393`; `request-tracking-architecture.adoc:96`
+
+[cols="2,3"]
+|===
+| Documented | Real
+
+| Every error has the content type `application/problem+json` | What Jetty refuses itself gets an HTML page: a path with encoded separators (400), headers that are too large (431, xref:code-review-rest-gateway.adoc#_gw_131[GW-131]) and, with TLS, a host name that is not in the certificate (400, xref:code-review-rest-gateway.adoc#_gw_132[GW-132])
+| "Allowed: [GET]" | "Allowed: GET" (GRH `:361-373`)
+| The answer to a large body names its size | It always names the limit plus one byte (GRH `:659-662`)
+| Missing property: pointer `/name`, "required property 'name' not found" | Pointer `""`, "Object does not have some of the required properties [name]"
+| The type of a 404 has no anchor | It ends in `#not-found` (`ProblemDetail.java:76`)
+| Entries of `violations` have the key `detail` (tracking pages) | A 422 of the gateway uses `message` (`ProblemDetail.java:243`). Clients meet both forms in the same API.
+|===
+
+These causes are missing: 400 for a missing or invalid trace ID, 404 for a disabled route, an unknown request or an unknown parent, and 503 when the store cannot be reached.
+The page on attachments lacks 401, 403 and 413.
+
+`gateway.adoc` contains a second, shorter version of the table with the same gaps.
+
+*Recommendation:* keep only `error-reference.adoc`, take the examples from real answers, and use one name for the text of a violation.
+
+[[_doc_116]]
+=== DOC-116 — Error codes and log messages are not documented, and several log texts mislead
+
+* Severity: MINOR | Category: completeness, clarity | Evidence: source
+* Location: `jwt-processor.adoc:63`; JWT guide `:197-198`; `AuthLogMessages.java:30-32`; `JwtLogMessages.java`; `RestApiLogMessages.java`
+
+`jwt.error.code` is the attribute on which a flow would branch, but its values are listed nowhere.
+The code uses AUTH-001, 002, 003, 005, 006, 007, 008 and 010 (MIA `:190`, `:215`, `:240`, `:264-278`).
+The comment in `AuthLogMessages` claims that all ten codes "are emitted here"; 004 and 009 are never used.
+
+The main code defines 140 log messages with stable identifiers.
+Three of them are mentioned in the documents, and there is no list.
+Two numbering schemes also look alike: `AUTH-1` is a log message, `AUTH-001` an error code.
+
+[cols="1,3"]
+|===
+| Message | Problem
+
+| JWT-108 | "Token validation will fail." In fact the service cannot be enabled.
+| JWT-201, 202, 203 | Name neither the file nor the issuer.
+| JWT-103 | Does not say that the issuer is skipped.
+| JWT-104 | Offers the type "content", which is not supported.
+| JWT-111 | Says that only environment variables are used from now on. The properties in NiFi count as well.
+| REST-118, 119 | REST-118 names neither the route nor the setting, REST-119 does not name the route.
+| REST-108 | Appears only when there is no usable route at all, but says "route '(none)' has no path".
+| AUTH-121 | Appears also when the service is just not enabled.
+| REST-11, 13 | Say "accepted" before the request is in the queue. If the queue is full, the client gets 503.
+|===
+
+*Recommendation:* document the error codes in a table.
+Generate a list of the log messages from the code, and correct the texts above.
+
+[[_doc_117]]
+=== DOC-117 — The documented form `{id:\\d+}` does not work in NiFi, and it can match more than one segment
+
+* Severity: MINOR | Category: correctness | Evidence: executed
+* Location: `gateway.adoc:30-31`; `configuration.adoc:511-512`; `RoutePattern.java:36-41`
+
+Entered as documented, with two backslashes, the expression matches nothing.
+One backslash is needed in the property dialog of NiFi and in a YAML value without quotes.
+Two are needed in a properties file and in a YAML value in double quotes.
+In most cases the wrong form gives no message, and the route just answers 404.
+A YAML value in double quotes with only one backslash makes the whole file unreadable, so all routes and issuers in it are lost.
+
+All three places also promise that a placeholder matches "a single segment".
+With an expression of one's own it can match more; see xref:code-review-rest-gateway.adoc#_gw_114[GW-114].
+
+The rule for names is not documented: letters and digits only, beginning with a letter.
+`{user_id}` or `{user-id}` is the obvious thing to write, and the gateway then does not start; see xref:code-review-rest-gateway.adoc#_gw_120[GW-120].
+
+*Recommendation:* show which spelling belongs where, name the rule for names, and correct the sentence about the segment.
+
+[[_doc_118]]
+=== DOC-118 — What happens after a wrong setting is not documented
+
+* Severity: MINOR | Category: completeness | Evidence: source
+* Location: `configuration.adoc:458-480`, `:640`; `README.adoc:75-81`; `QuickStart.adoc:150`
+
+The effects are drastic, and a reader cannot guess them:
+
+* Without a valid route the gateway opens no port (RGP `:279-285`).
+* Attachment limits without `tracking-mode=attachments` remove the route (`RouteConfiguration.java:93-96`).
+* A maximum above the global hard limit stops the whole gateway (RGP `:429-433`), and so do two routes with the same path (GRH `:208-216`).
+
+Three statements about files and variables are wrong:
+
+* The example for a configuration file sets `rest.gateway.listening.port` (`configuration.adoc:636-648`).
+The same page says that files supply only issuers and `restapi.*` (`:544`), and that is what the code does (RGP `:257-261`).
+A reader who changes the port in this example gets no message, and the gateway keeps its default.
+* The main README says that both processors can be configured with environment variables, and the JWT guide speaks of "core settings" (`:213`).
+Only issuers can be set this way.
+* The quick start recommends the export panel for automated deployments.
+For a route with a schema, the export writes `<see processor properties>` as the schema, and a gateway with this value does not start; see xref:code-review-ui.adoc#_ui_138[UI-138].
+
+*Recommendation:* add a section "What happens if…" to the configuration reference, and correct the three statements.
+
+[[_doc_119]]
+=== DOC-119 — A relationship and several attributes for flow developers are not documented or described wrongly
+
+* Severity: MINOR | Category: completeness, correctness | Evidence: source
+* Location: `gateway.adoc:255-326`; `request-tracking-api.adoc:202-203`; `RestApiAttributes.java:67`
+
+* The relationship `attachments` and the route name `_attachments` appear in no table (RGP `:337-342`; `AttachmentsEndpointHandler.java:54`, `:271`).
+The relationship also becomes visible only after the first start.
+* `error.message` on the `failure` relationship is missing (RGP `:601-603`).
+* `rest.trace.accepted.at` is described as the time of acceptance.
+It is the time when the FlowFile is created (RGP `:542-545`), so it differs from `acceptedAt` in the status, and after a backlog by a lot.
+The documented template for a status update copies it into `acceptedAt` (`request-tracking-api.adoc:231`), so the first update changes the time that the client sees.
+* `rest.trace.attachments.min.count` is missing when the minimum is 0 (RGP `:440-442`).
+* The authenticator writes claim attributes also when the check of roles or scopes fails (MIA `:177-193`).
+`jwt-processor.adoc:16` says so, the JWT guide does not.
+
+*Recommendation:* complete the table, and add the relationships as a table of their own.
+
+[[_doc_120]]
+=== DOC-120 — No document says that attachments are counted per NiFi node
+
+* Severity: MINOR | Category: correctness | Evidence: source
+* Location: `attachments-api.adoc:97-98`; `request-tracking-architecture.adoc:116`
+
+The page on attachments says that the maximum can be exceeded "slightly" after a restart.
+The architecture page calls the store "cluster-safe" and does not mention that the counter is not in it.
+Every NiFi node counts for itself; see xref:code-review-rest-gateway.adoc#_gw_123[GW-123].
+With three nodes, three times the maximum is possible.
+The other direction is missing as well: if the uploads of one request reach different nodes, the minimum may never be reached, and the request stays in `COLLECTING_ATTACHMENTS`.
+
+*Recommendation:* say that the limit holds per node and since its last start.
+
+[[_doc_121]]
+=== DOC-121 — Gaps and errors in the description of the issuer settings
+
+* Severity: MINOR | Category: correctness, completeness | Evidence: executed (first five points), source
+* Location: `configuration.adoc:39`, `:93-95`, `:536-693`; `standards.adoc:20`
+
+* Issuers in a YAML list are named after their `id` or `name`.
+Without either, as in the YAML example of the page, they get the names 0, 1, 2 and so on, while the example in the other format counts from 1.
+No document mentions this; only the example file uses `id` (`cui-nifi-extensions-example.yml:38-42`).
+It is dangerous: `issuer.1.enabled=true` in the UI switches on the *second* entry of the YAML example, which the file disables.
+* Two entries that get the same name are merged without a message.
+In the test, one entry had `id: 1`, and the next one stood at position 1 without an `id`.
+Only one issuer was left, and its tokens were checked with the key file of the other one.
+* `EdDSA` is accepted, but missing in the list of algorithms.
+* One algorithm that is not allowed, for example `HS256`, prevents the service from starting.
+* The Kubernetes example (`configuration.adoc:600-621`) uses a host inside the cluster.
+If its name resolves to a private address, no issuer is left.
+The example does not mention the setting for private addresses.
+* `client-id` is compared with `azp` only, not with `client_id`.
+* The token check is said to use "the same configuration as the processor" (`configuration.adoc:672`).
+This holds for issuers, not for roles and scopes; see xref:code-review-ui.adoc#_ui_122[UI-122].
+* Names from environment variables cannot contain an underscore; see xref:code-review-jwt-core.adoc#_core_118[CORE-118].
+* The source type `content` is said to be "recognized but not yet supported" (`configuration.adoc:90`).
+The code does not know it: it logs an unknown type and then chooses the type from the source that is set (ICP `:396-411`).
+
+*Recommendation:* add these points to the property table, give every entry of the YAML example an `id`, and test the examples.
+
+[[_doc_122]]
+=== DOC-122 — The guides for browser tests describe fixtures and files that no longer exist
+
+* Severity: MINOR | Category: correctness | Evidence: source
+* Location: `implementation-guide.adoc:40`, `:54-64`, `:134-139`, `:190-192`; `accessibility-testing-guide.adoc:52`, `:57`, `:84`; `processor-api-manager-guide.adoc:37-45`, `:68-88`; `roundtrip-testing.adoc:89`, `:99`; `e-2-e-playwright/README.adoc:78`
+
+* `accessibilityTest`, `gatewayTest`, `authenticatedPage` and `utils/processor-setup-helper.js` do not exist.
+The real exports are `test`, `serialTest`, `serialGatewayTest`, `expect` and `takeStartScreenshot` (`fixtures/test-fixtures.js:24`, `:97`, `:180`, `:281-282`).
+* Both examples of the accessibility guide (`accessibility-testing-guide.adoc:59-82`) use `AccessibilityHelper` without importing it.
+* One example teaches `test.skip('Processor setup failed')`.
+A failed setup must fail the test, not hide it.
+* The folders `screenshots/` and `videos/` are never created; the files are in the folder of each test.
+* The accessibility guide mentions a known violation "marked as expected failure".
+No test contains such a mark.
+* The README names `utils/constants.js` as the place for the test accounts.
+They come from `test-credentials.env`, and the seven environment variables that override them are not mentioned (`constants.js:94-127`).
+
+*Consequence:* a new contributor who copies an example gets import errors.
+
+*Recommendation:* reduce the guides to one page and take the examples from existing tests.
+
+[[_doc_123]]
+=== DOC-123 — The build and deployment documents describe commands and rules that do not hold
+
+* Severity: MINOR | Category: correctness, consistency | Evidence: source
+* Location: see the table
+
+The larger problems are in xref:build-ci-container-review.adoc[BLD-101, BLD-103, BLD-104, BLD-119 and BLD-125].
+In addition:
+
+[cols="2,3"]
+|===
+| Place | Problem
+
+| `flow-pipeline.adoc:130` | Says that a test class runs after the others. The classes run in parallel (`junit-platform.properties`).
+| `flow-pipeline.adoc:138-154` | The manual check needs containers that Maven has already stopped.
+| `flow-pipeline.adoc:156-165` | The advice "Restart the NiFi container after changes" has no effect. The flow is part of the image, so the image has to be built again.
+| `integration-testing/README.adoc:141` | Not all scripts "can be run from any directory": `debug-containers.sh` and `debug-nar-deployment.sh` need `src/main/docker` as the current folder.
+| `integration-testing/README.adoc:271` | The address of the key set is not a setting of the processor.
+| `integration-testing/README.adoc:298` | "All tests are read-only", but `RestApiGatewayIT` and `AttachmentFlowIT` create FlowFiles, status entries and attachments.
+| `integration-testing/README.adoc:309` | Does not say that the certificate ends on 5 March 2027.
+| `BuildingGuide.adoc:36-51`, `AGENTS.md:22-30`, `nifi-cuioss-ui/README.adoc:52` | The first consists of `./mvnw` commands, the other two forbid them. The script they demand is excluded from the repository (`.gitignore:37`), so an outside contributor cannot follow the rule.
+| `BuildingGuide.adoc:32` | The linked repository with the coding standards is archived.
+| `AGENTS.md:8` | The contracts for JWT attributes are in the common module, not in the API module.
+|===
+
+*Recommendation:* one page for contributors with plain Maven and npm commands, and a separate section for the tooling of the maintainers.
+
+[[_doc_124]]
+=== DOC-124 — Both decision records are "proposed", not linked, and contradict the code
+
+* Severity: MINOR | Category: consistency | Evidence: source
+* Location: `doc/adr/0001-Attribute-context_UI_values_are_built_with_DOM_APIs_not_string_interpolation.adoc:57-87`; `doc/adr/0002-Similarly-shaped_parsers_with_different_split_semantics_are_not_force-unified.adoc:27-40`
+
+* Record 0001 says that elements with attributes are built with DOM functions, and calls the rule "unconditional".
+The only way around it is a value that goes through an escaper for quotation marks (`:69-71`).
+About 25 places in five files write a value into a tag, and only one of them uses such an escaper; see xref:code-review-ui.adoc#_ui_139[UI-139] for the ones that insert texts.
+* Record 0002 defends two parsers, because the names of issuers may contain dots and must be split at the last one.
+The server splits at the first dot (`DynamicPropertyGroupParser.java:75-79`), so such an issuer does not work; see xref:code-review-ui.adoc#_ui_110[UI-110].
+* Both have the status "Proposed", and no other document links to them.
+
+*Recommendation:* decide on both.
+For 0001, extend the exception to fixed class names and numbers, or change the places; correct 0002 together with UI-110; and link the records from the architecture page.
+
+[[_doc_125]]
+=== DOC-125 — Eleven of the 16 diagrams contain errors
+
+* Severity: MINOR | Category: correctness | Evidence: source
+* Location: `doc/resources/diagrams`
+
+[cols="2,3"]
+|===
+| Diagram | Error
+
+| `api-gateway-pattern.svg` | "HTTPS request", and the order of the checks (<<_doc_112,DOC-112>>)
+| `jwt-token-flow.svg` | `jwt.present = true` appears before the validation (`:83`); a "failure relationship" whose name is `authentication-failed` (`:157`); groups are shown as part of the authorization check, but nothing checks them (`:128-129`)
+| `tracking-modes.svg` | The window for uploads closes with `PROCESSED` (`:81-110`). In fact it stays open until the maximum is reached (<<_doc_105,DOC-105>>).
+| `attachment-flow.svg` | `Wait` leads directly to the end; the chain that updates the status is missing (`:51-81`)
+| `request-tracking-overview.svg` | `PROCESSED` is final; according to the guide a flow may continue from there (`:9`)
+| `request-tracking-status-query.svg` | Says that entries are "prefix-matched from the cache" (`:70`). Only the path of the request is matched by prefix; the lookup uses the exact ID.
+| `configuration-properties.svg` | Keys for issuers without `issuer.`, a property `cs.reference` that does not exist, no setting for private addresses (`:29-74`)
+| `attachments-api-error-handling.svg` | The answers 409 for a closed window and 503 are missing (`:73-103`)
+| `configuration-overview.svg` | One arrow leads from UI, files and environment to all settings of the controller service (`:36-40`, `:65`). Files and environment supply only issuers. That files also supply the routes of the gateway is missing.
+| `attachment-status-lifecycle.svg` | "The status is authored by the AttachmentsEndpointHandler" (`:86`). It writes only the change to `PROCESSED`; the first status comes from the gateway itself (`ApiRouteHandler.java:243`), all others from the flow.
+| `architecture.svg` | Three arrows point the wrong way, for example "api implements common" (`:90-111`). The dependency of `nifi-cuioss-processors` and `nifi-cuioss-ui` on `nifi-cuioss-common` is missing.
+|===
+
+*Recommendation:* correct them, and list them in the release steps, because a text search does not find a wrong diagram.
+
+[[_doc_126]]
+=== DOC-126 — Structure: no page on security, four indexes, and facts with several homes
+
+* Severity: MINOR | Category: structure, duplication | Evidence: source
+* Location: `README.adoc:161-191`; `doc/README.adoc`; `doc/reference/README.adoc`; `doc/architecture/README.adoc:64-73`
+
+*What works:* guides, architecture and reference are separated, each module that contains code has a README, and the names of the files say what is in them.
+
+*What does not:*
+
+* *No page on security.*
+Which client counts as local, what happens without `audience`, what TLS settings mean: this is scattered over many documents or missing.
+What a trace ID allows its holder to do is described nowhere.
+The repository also has no `SECURITY.md` of its own and does not mention the one of the organization.
+* *Four competing indexes.*
+The main README, `doc/README.adoc`, `doc/reference/README.adoc` and the end of `doc/architecture/README.adoc` list different subsets.
+The decision records are in none of them.
+* *Several homes for one fact.*
+In each of the following cases the copies differ:
+
+[cols="2,3"]
+|===
+| Fact | Homes
+
+| Answer of `/status` | `request-tracking-api.adoc`, `request-tracking-architecture.adoc`, `gateway.adoc`
+| Order of the checks | `gateway.adoc`, one diagram, two classes (<<_doc_112,DOC-112>>)
+| Error table | `error-reference.adoc`, `gateway.adoc`, `attachments-api.adoc`
+| Names of the metrics | `metrics-api.adoc`, `gateway.adoc`, one class
+| Time limit for attachments | four places (<<_doc_105,DOC-105>>)
+| Setting up an issuer | quick start, JWT guide, walkthrough, `configuration.adoc`, Help tab
+|===
+
+* *Mixed purpose.*
+The main README presents `/metrics` as a feature, while `metrics-api.adoc:19-33` calls it internal and temporary.
+Three documents have more than 400 lines; `configuration.adoc` with 693 lines mixes properties, the trust model for proxies, migration notes and a list of endpoints.
+
+*Recommendation:*
+
+. Write `doc/security.adoc`: trust boundaries, defaults, a hardening checklist, and what the gateway does *not* do.
+. Keep one index in `doc/README.adoc`, and let the main README link to it.
+. Give each fact in the table one home, and replace the copies by links.
+. Merge the three descriptions of the issuer setup into one.
+
+== Minor findings: Javadoc and annotations
+
+[[_doc_127]]
+=== DOC-127 — The contract of the service interface hides two exceptions
+
+* Severity: MINOR | Category: Javadoc, contract | Evidence: source
+* Location: `JwtIssuerConfigService.java:38-54`; `JwtAuthenticationConfig.java:22-46`
+
+`JwtIssuerConfigService` is the only interface that other NAR files can use, so its Javadoc is the contract.
+It documents only `TokenValidationException`.
+
+* While the service is not enabled, the implementation throws `IllegalStateException`; for a missing token, `NullPointerException` (CS `:240-258`).
+In NiFi the framework answers first, with a subclass of the former (`ControllerServiceDisabledException`).
+The authenticator depends on this exception to retry later (MIA `:163-170`).
+The gateway does not know about it and answers 500 (GRH `:229-237`).
+This can happen only while the gateway is being stopped, because NiFi does not disable a service that a running processor uses.
+* Nothing is said about calls from several threads.
+* Only `getSecurityEventCounter()` says what happens after the service was disabled, "empty if the service is not enabled" (`JwtIssuerConfigService.java:60`).
+In NiFi this is wrong, because the framework throws here as well.
+* `getAuthenticationConfig()` promises the "JWKS settings" (`JwtIssuerConfigService.java:50`).
+The record contains one of them, whether HTTPS is required.
+* `JwtAuthenticationConfig` calls the refresh interval and the timeout "per-issuer operational settings".
+In fact both are global (ICP `:568-583`).
+The rules that its constructor enforces are not mentioned.
+
+*Recommendation:* document both exceptions, the thread safety and the life cycle.
+Let the gateway answer 503 instead of 500 in this case.
+
+[[_doc_128]]
+=== DOC-128 — The annotations that NiFi shows to its users are incomplete
+
+* Severity: MINOR | Category: completeness | Evidence: source
+* Location: MIA `:81-88`; `JwtProcessorConstants.java:47-61`; RGP `:80-84`, `:180-188`; CS `:64-69`, `:168-181`
+
+NiFi builds the built-in help of a component from its annotations.
+
+* The authenticator lists its attributes without `jwt.subject`, `jwt.issuer`, `jwt.expiration`, `jwt.roles`, `jwt.groups`, `jwt.scopes` and `jwt.authorized`.
+* The descriptions of its relationships do not mention tokens that are missing or lack a role.
+* The gateway has only tags and a description: no written attributes, no dynamic properties, no dynamic relationships, no note that it opens a port.
+* A dynamic property of the gateway has no description, and every name that begins with `restapi.` is accepted, also a misspelled one; see xref:code-review-rest-gateway.adoc#_gw_104[GW-104].
+* Dynamic properties of the service that are not for issuers are described only as "Dynamic property".
+
+*Recommendation:* add `@WritesAttributes`, `@DynamicProperty` and `@DynamicRelationship` with the content of the reference pages.
+
+[[_doc_129]]
+=== DOC-129 — Javadoc of the routes and the schema check promises behavior that does not exist
+
+* Severity: MINOR | Category: Javadoc | Evidence: executed (schema), source
+* Location: `RouteConfiguration.java:39`, `:43-44`; `RouteConfigurationParser.java:51`, `:78`; `JsonSchemaValidator.java:56`, `:119-121`; `GatewayRequestHandler.java:72-73`
+
+* "Disabled routes are skipped during matching": they match and answer 404.
+* A schema is described as a file path only; an inline schema is possible as well.
+* The outcome is "null when false": a configured value is kept.
+* `JsonSchemaValidator` promises an `IllegalStateException` for a schema that is not valid.
+It throws one only if the file cannot be read.
+Text that is not JSON leads to `JsonParsingException`, and JSON that is not a schema to `InvalidSchemaException`.
+Neither names the route.
+* The comment on parsing says nothing about text after the first value, which is silently ignored; see xref:code-review-rest-gateway.adoc#_gw_102[GW-102].
+* Routes with placeholders are said to be tried "in registration order".
+The order comes from a `HashMap`; see xref:code-review-rest-gateway.adoc#_gw_103[GW-103].
+
+*Recommendation:* correct the texts together with the findings they belong to.
+
+[[_doc_130]]
+=== DOC-130 — Security comments that claim more than the code does
+
+* Severity: MINOR | Category: false security claim | Evidence: source
+* Location: `LogSanitizer.java:29-31`; `JwksValidationServlet.java:298`, `:362-366`, `:385-386`; `JwtValidationService.java:164-165`; `ProxyContextPathServlet.java:52-53`; `GatewayProxyServlet.java:125-130`; `gateway.adoc:118`
+
+[cols="3,3"]
+|===
+| Comment | Code
+
+| `LogSanitizer`: cleaning happens "at the sink so no individual call site has to remember" | It is called at 24 places by hand. The debug messages of `JwksValidationServlet` write raw values (`:158`, `:190`), and the gateway does not use it at all; see xref:code-review-jwt-core.adoc#_core_105[CORE-105].
+| `JwksValidationServlet:298`: resolving the name once protects against DNS rebinding | A comment 40 lines above explains correctly that a gap remains (`:253-264`).
+| The component ID is "UUID-validated" by the filter; `gateway.adoc` says "UUID check" | The filter accepts any text of letters, digits, `-` and `_` (`ProcessorIdHeaderValidator.java:52`).
+| `GatewayProxyServlet`: transport errors and other status codes of the discovery return one text, "so the endpoint cannot be used to probe which hosts and ports are reachable" | True for these two cases. An answer with status 200 that is not JSON or has no `token_endpoint` gets a text of its own (`GatewayProxyServlet.java:719-737`), so a web server that answers can be told from one that does not. The token request next to it even returns the status of the other side (`:648-649`, `:787-789`).
+| `JwksValidationServlet:362-366`: private addresses are allowed only by settings that "the NiFi administrator has explicitly set" | The setting counts on every component that has no linked service (`:435`), also on one that a flow developer has created.
+| `JwtValidationService:164-165`: if building fails, "the previous validator stays cached and usable" | Not if the settings cannot be copied afterwards; see xref:security-review.adoc#_sec_122[SEC-122].
+|===
+
+*Consequence:* a developer who reads these comments sees a protection and does not look further.
+
+*Recommendation:* correct the comments, or make them true.
+For `LogSanitizer` this would mean a wrapper around the logger.
+
+[[_doc_131]]
+=== DOC-131 — The Javadoc of the servlets describes older requests and answers
+
+* Severity: MINOR | Category: Javadoc | Evidence: source
+* Location: `JwtVerificationServlet.java:46-71`; `JwksValidationServlet.java:138`, `:170`, `:199`; `JwtValidationService.java:44-45`; `GatewayProxyServlet.java:62-69`, `:150-155`; `ComponentConfigReader.java:43`
+
+* The described request bodies contain a field `processorId`.
+It is ignored; the header `X-Processor-Id` is needed.
+* `JwtVerificationServlet` uses "the same configuration and logic" as the authenticator, and `JwtValidationService` "the same TokenValidator instance".
+It is a separate instance, and roles and scopes are not checked.
+* The list of endpoints of `GatewayProxyServlet` lacks the health endpoint.
+* A comment in the same class speaks of the "sanitize-and-fall-through shape" of the gateway.
+The gateway refuses invalid input with 400.
+* The answer that `JwtVerificationServlet` describes lacks the fields `issuer`, `authorized`, `scopes` and `roles` (`JwtVerificationServlet.java:60-71` against `:288-310`).
+* `ComponentConfigReader` works "without network round-trips", says its class comment.
+The class contains a REST client for the cases in which this does not work.
+
+Similar places in the same classes are listed in xref:code-review-ui.adoc#_ui_145[UI-145].
+
+*Recommendation:* update the texts when the findings on these servlets are fixed.
+
+[[_doc_132]]
+=== DOC-132 — Log messages of the UI describe the wrong event
+
+* Severity: MINOR | Category: clarity | Evidence: source
+* Location: `JwksValidationServlet.java:219`, `:245-250`, `:320-323`, `:675`; `GatewayProxyServlet.java:363`, `:694`, `:833-836`, `:1192`
+
+* "SSRF attempt blocked for JWKS URL" also appears when a host name cannot be resolved, for example after a typing error, and for requests of the tester.
+* "URL security violation for JWKS URL" appears for every other checked address as well.
+* "Token fetch SSRF blocked" is also used for the search of the token endpoint.
+* "Failed to resolve issuer hosts" can never appear, because the method it guards does not throw the exception.
+* Two debug messages contain `%d`, which `CuiLogger` does not replace.
+
+*Consequence:* the one log line that should raise an alarm appears for harmless mistakes.
+Operators learn to ignore it.
+
+*Recommendation:* one message per event, and `%s` in all of them.
+
+[[_doc_133]]
+=== DOC-133 — Text files with broken characters that nobody loads
+
+* Severity: MINOR | Category: dead code | Evidence: source
+* Location: `nifi-cuioss-processors/src/main/resources/i18n`; `NiFiI18nResolver.java:33`
+
+The processors module contains an English and a German text file with 105 lines each.
+The code loads only the file of the common module, which has no German version.
+The German file also has 56 broken characters in 34 lines.
+
+Related: `JwtConstants.java:21-24` announces constants for the "token location" and "HTTP headers" that do not exist, and its class `Error` is not used.
+`GatewayProxyServlet.java:86-107` copies 22 of the 30 property names by hand.
+Eight are missing in the copy, among them the four settings for requests that come through a proxy.
+
+*Recommendation:* delete the two files, or move correct versions to the common module.
+
+[[_doc_137]]
+=== DOC-137 — The example for trusted proxies breaks a rule of the library
+
+* Severity: MINOR | Category: security, clarity | Evidence: source
+* Location: `configuration.adoc:298`, `:414-417`, `:428`
+
+The example `10.0.0.0/8` trusts a whole private network.
+The library says about this setting: "A configured range must contain only proxies", because every address in the range is skipped when the client is determined.
+For clients inside this network this has two effects, also if they come through the real proxy.
+One of them can choose the address with which it is recorded, and all others are recorded with the address of the proxy.
+The address is written to the log and to the FlowFile attribute `http.remote.host` (RGP `:517`); the reference mentions only the log.
+The other weakness, a client that calls the gateway directly and sends the header itself, is described in xref:code-review-rest-gateway.adoc#_gw_115[GW-115].
+
+The document also does not name the headers `X-ProxyScheme`, `X-ProxyHost` and `X-ProxyPort`, which are read as well if `trust-all` is set.
+
+*Recommendation:* use the address of a single proxy in the example, and quote the rule.
+
+== Observations
+
+[[_doc_134]]
+=== DOC-134 — Package documentation of the gateway module is incomplete
+
+* Severity: INFO | Category: Javadoc | Evidence: source
+* Location: `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest`
+
+The package has a `package-info.java` without `@NullMarked`.
+Its four subpackages `config`, `handler`, `server` and `validation` have none, so the null rules of the project do not apply to them formally.
+All other modules are complete.
+The package `de.cuioss.nifi.jwt.config` exists in two JAR files.
+
+[[_doc_135]]
+=== DOC-135 — Comments refer to notes that a reader cannot look up
+
+* Severity: INFO | Category: clarity | Evidence: source
+* Location: `ApiRouteHandler.java:173`, `:236`, `:295`, `:309`; `RequestStatusStore.java:98`, `:162`; `AttachmentsEndpointHandler.java:203`, `:286`, `:331`; RGP `:149`, `:196`, `:206`, `:345`, `:700`; `JwtVerificationServlet.java:118`
+
+Fifteen comments carry labels such as "M5", "C1" or "F1".
+They come from an earlier review list that is not in the repository.
+The text after the label is useful; the label is not.
+
+Some comments tell the history of the code instead of its state (GRH `:263`, `GatewayProxyServlet.java:301`, `RestApiAttributes.java:40`).
+
+[[_doc_136]]
+=== DOC-136 — Small inaccuracies in Javadoc
+
+* Severity: INFO | Category: Javadoc | Evidence: source
+* Location: see the list
+
+* RGP `:77-78`: "HTTP responses are sent synchronously in the Jetty handler thread, then a FlowFile is enqueued" is the wrong way round. The request is enqueued first; only for this reason can a full queue lead to a 503.
+* `SanitizedRequest.java:47`: not only `Authorization` is left out, but eight headers.
+* `HttpRequestContainer.java:31`, `:37`, `:41`: names the wrong class, calls the path "full" although the query and the prefix of a proxy were removed, and promises an empty body for GET.
+* `AbstractManagementHandler.java:23-28`: names only two of its three subclasses and says "no authorization requirements", although the class holds roles and scopes.
+* `EndpointHandler.java:58`: prefix matching applies "instead of" exact matching; in fact both apply.
+* `JettyServerManager.java:163`: "gracefully" would need a stop timeout, which nobody sets.
+* `RouteConfigurationParser.java:141-143`, `:236`: a time limit without attachments mode and negative counts are replaced without a message, although the method next to it explains why it warns.
+
+[[_doc_138]]
+=== DOC-138 — Conditions for the UI endpoints are not documented
+
+* Severity: INFO | Category: completeness | Evidence: source
+* Location: `configuration.adoc:664-693`
+
+The list of endpoints does not mention that
+
+* the UI reaches the gateway at `localhost`; see xref:code-review-ui.adoc#_ui_118[UI-118],
+* all requests except the one for `context-path` need the header `X-Processor-Id`,
+* only key files in the directory of `nifi.properties` or below it can be tested; the property `nifi.jwks.allowed.base.path` that should change this has no effect, see xref:code-review-ui.adoc#_ui_121[UI-121],
+* tokens can be fetched only from issuers of the linked service,
+* the endpoints `component-info` and `context-path` exist; only `gateway.adoc:181`, `:191` lists them.
+
+[[_doc_139]]
+=== DOC-139 — Reference pages tell the history of the project
+
+* Severity: INFO | Category: structure | Evidence: source
+* Location: `configuration.adoc:103-115`, `:412`; `metrics-api.adoc:25-33`; `request-tracking-api.adoc:305`; `request-tracking-architecture.adoc:112`; `test-logging.adoc:102-116`
+
+"Breaking change", "earlier releases" and "transitional" are useful for whoever updates, but no text names a version.
+Such notes belong into the release notes; if they stay, they need the version.
+
+[[_doc_140]]
+=== DOC-140 — Smaller points
+
+* Severity: INFO | Category: clarity | Evidence: source
+
+* A maximum of 0 attachments means "use the hard limit" in a route and "accepts none" in a stored entry.
+`attachments-api.adoc:84`, `:116`, `request-tracking-architecture.adoc:98-100` and `error-reference.adoc:61` do not set the two apart.
+* `request-tracking-architecture.adoc:21-28` lists "valid transitions".
+Nothing enforces them; the gateway shows what a flow writes.
+* `request-tracking-architecture.adoc:70-72` calls the parent ID a UUID.
+The value comes from the client and is not checked.
+* `configuration.adoc:49` says about private addresses "enable only for development", the property itself recommends the setting for identity providers in an internal network (CS `:131-132`).
+* `configuration.adoc` names properties by their technical names, `attachments-api.adoc:123-152` and `request-tracking-api.adoc:316-341` by their display names.
+* No document says which versions of JSON Schema work.
+Without `$schema` it is draft 2020-12; with it, 2019-09, 7, 6 and 4 work as well (executed).
+The Javadoc of `JsonSchemaValidator` (`:38`) names only 2020-12.
+* `/health` answers `UP` as long as the server runs, also when no key could be loaded.
+The documents list the endpoint without saying so.
+* `attachments-api.adoc:8` refers to a specification that an outside reader cannot open.
+* `configuration.adoc:586` lists five of the six settings of the service.
+* No document describes the limits of 1,024 characters per header value and of about 8 KB for all headers; see xref:code-review-rest-gateway.adoc#_gw_131[GW-131].
+
+== Documents that other findings touch
+
+These statements are wrong or incomplete because of a finding in another report.
+They have to be corrected together with it, or before it if the fix takes time.
+
+[cols="3,3,1"]
+|===
+| Place | Statement | Finding
+
+| Help tab, `index.html:98-257` | Explains settings and result codes that do not exist | xref:code-review-ui.adoc#_ui_112[UI-112]
+| `cui-nifi-extensions-example.yml:3-6` | "Every key below is actually read" | xref:code-review-jwt-core.adoc#_core_101[CORE-101]
+| `configuration.adoc:28-30` | A JWKS request "times out" after this time | xref:code-review-jwt-core.adoc#_core_113[CORE-113]
+| `configuration.adoc:42-45` | HTTPS for JWKS can be disabled for development | xref:code-review-jwt-core.adoc#_core_107[CORE-107]
+| `configuration.adoc:32-35` | Tokens up to 16 KB are accepted | xref:code-review-rest-gateway.adoc#_gw_131[GW-131]
+| `configuration.adoc:542-544` | Settings in the UI win over files | xref:code-review-ui.adoc#_ui_104[UI-104], xref:security-review.adoc#_sec_117[SEC-117]
+| `configuration.adoc:689`, `gateway.adoc:169` | The tester is "SSRF-protected"; nothing says that read permission is enough to send requests | xref:code-review-ui.adoc#_ui_116[UI-116]
+| `gateway.adoc:118`, `:186-189` | Authorization per component for all endpoints | xref:code-review-ui.adoc#_ui_147[UI-147]
+| `jwt-processor.adoc:58-61`, JWT guide `:171-181` | Attributes are "omitted" if the token has no such value. That foreign ones then stay on the FlowFile is said only for a missing token and for `jwt.error.*` (JWT guide `:187`, `:191`) | xref:code-review-jwt-core.adoc#_core_103[CORE-103]
+| `metrics-api.adoc:228-241` | Token counters can be used like the others | xref:code-review-rest-gateway.adoc#_gw_122[GW-122]
+| `configuration.adoc:514` | A fixed path wins over a placeholder; two placeholder routes are not mentioned | xref:code-review-rest-gateway.adoc#_gw_103[GW-103]
+| `QuickStart.adoc:67-68` | An SSL service enables HTTPS; its truststore has no effect | xref:code-review-rest-gateway.adoc#_gw_132[GW-132]
+| `README.adoc:23` | "automatic JWKS key rotation" | xref:code-review-jwt-core.adoc#_core_106[CORE-106], xref:security-review.adoc#_sec_114[SEC-114]
+| `README.adoc:124`, JWT guide `:226-242`, `AttachmentMergeGuide.adoc:189-196` | The flow of the test environment is shown as an example; nothing says that its settings must not be copied | xref:security-review.adoc#_sec_127[SEC-127]
+| `README.adoc:57` | The API NAR contains only interfaces | xref:build-ci-container-review.adoc#_bld_106[BLD-106]
+| `README.adoc:64` | NAR files can be downloaded from GitHub releases | xref:build-ci-container-review.adoc#_bld_114[BLD-114]
+| `standards.adoc:28-29`, `e-2-e-playwright/README.adoc:69`, `:272`, `accessibility-testing-guide.adoc:8` | Accessibility is "verified" against WCAG | xref:test-quality-js-e2e-integration.adoc#_tqf_106[TQF-106]
+| `configuration.adoc:650-662` | Two issuers side by side; nothing says that every issuer is trusted for every role | xref:security-review.adoc#_sec_101[SEC-101]
+| `request-tracking-api.adoc:11` | The answer 202 "Accepted"; nothing says that the request can still be lost | xref:code-review-rest-gateway.adoc#_gw_107[GW-107]
+| `configuration.adoc:55`, `:552-560` | Names of issuers may be numbers; in a YAML map such a name can keep NiFi from starting | xref:code-review-jwt-core.adoc#_core_108[CORE-108]
+| `configuration.adoc:49` | Private addresses are allowed "narrowest grant first" | xref:code-review-jwt-core.adoc#_core_122[CORE-122]
+| `configuration.adoc:600-621` | The Kubernetes example uses a host inside the cluster; a certificate of a private authority is not accepted | xref:security-review.adoc#_sec_108[SEC-108]
+| `gateway.adoc:13`, `:279-286` | "Input Sanitization"; the table of attributes has no warning about their content | xref:security-review.adoc#_sec_109[SEC-109]
+| `request-tracking-api.adoc:348-358`, `AttachmentMergeGuide.adoc:124-128`, `configuration.adoc:226-229` | The cache server is set up without encryption and without a login | xref:security-review.adoc#_sec_106[SEC-106]
+| `BuildingGuide.adoc:51` | The integration tests can be started without naming a module | xref:build-ci-container-review.adoc#_bld_112[BLD-112]
+| `AGENTS.md:25`, `:55` | `verify -Psonar` is the "Quality gate"; "80% Java line coverage" | xref:build-ci-container-review.adoc#_bld_110[BLD-110]
+| `AGENTS.md:58` | JavaScript is formatted with Prettier | xref:code-review-ui.adoc#_ui_144[UI-144]
+| `AGENTS.md:69` | "No direct Hamcrest" | xref:build-ci-container-review.adoc#_bld_122[BLD-122]
+|===
+
+== Verified and correct
+
+*Configuration*
+
+* Names, defaults and the column "Required" of all 30 properties of the gateway, all 14 keys of a route, the five properties of the authenticator and the six of the service.
+* The alias `jwksUri`, the required key `issuer`, the ignored key `name`, and the correction between the source types `url` and `file`.
+* The rules for proxy headers: context path, trust-all, client address.
+* In `configuration.adoc:542-544` and `:584-588`: which keys are read from files, what has to be restarted after a change, and the precedence of NiFi properties, environment and files for single values of an issuer.
+
+*Gateway and tracking*
+
+* The order in which routes match, and in the text of `gateway.adoc:16` that the body is read only after the authentication.
+* The eight request headers that never reach a FlowFile, and the claims left out of `jwt.content.*`.
+* All ten problem types with title, status and anchor, and the values of `WWW-Authenticate`.
+* The rules for the `error` object in `request-tracking-api.adoc`, and the advice on size and eviction of the cache, except for the name of the service (<<_doc_110,DOC-110>>).
+* The body and links of the 202 answer, and the causes and texts of all three 409 answers.
+
+*UI and test environment*
+
+* Every endpoint of the UI in both lists (`configuration.adoc:664-693`, `gateway.adoc:139-195`) exists with the given method, and only logged-in NiFi users reach them.
+* The names of all modules and of all classes of the project.
+* Versions, ports, users and roles of the test environment; `flow.json` and `flow.json.gz` have the same content.
+
+*Javadoc*
+
+* All 140 log messages are used with the declared level and the right number of arguments, and no identifier appears twice per prefix.
+* The texts on choosing the type of a key source, on parsing algorithms and on mapping claims match the code.
+* The comments on the order of 404, 401 and 405, on the check for loopback addresses, on the roll-back when the queue is full, and on the remaining DNS gap (`JwksValidationServlet.java:253-264`) are exact.
+* The mappings in `web.xml` match the Javadoc of filters and servlets.
+* No property of the project is meant for a secret, so none needs the sensitive flag.
+
+== Second review
+
+A second reviewer, who did not know the first review, tried to disprove every finding, the verdict, both tables and the list of correct points, and tried the documented examples again.
+The text above is the corrected version.
+
+[cols="3,1"]
+|===
+| Result | Findings
+
+| Confirmed as written | 9
+| Confirmed, text corrected | 30
+| Severity raised from INFO to MINOR (DOC-137) | 1
+| Refuted | 0
+|===
+
+The most important corrections:
+
+* DOC-104 and DOC-106 now name the sentences that promise too much. The first version only said that a warning is missing.
+* The recommendation of DOC-105 would not have worked: the test flow, which was named as a model, does not close the window for uploads either.
+* DOC-125: eleven diagrams contain errors, not eight.
+* DOC-126 described the structure in five places inexactly. Two modules have no README, for example, and there is a fourth index.
+* DOC-116, DOC-127, DOC-130, DOC-131 and DOC-136 contained quotes that were shortened or taken out of their context.
+* The first version called the module diagram correct. Three of its arrows point the wrong way.
+* DOC-110 and DOC-121 each got a point that no report had: the old names of the cache services, and the source type `content`.
+
+The security review that followed added the merged entries to DOC-121, two rows to DOC-130, and the advice on proxies to DOC-104.
+
+No running NiFi, no browser and no cluster was used.

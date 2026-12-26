@@ -1,0 +1,760 @@
+= Test Quality: JavaScript, Browser and Integration Tests
+:toc: left
+:toclevels: 2
+
+Scope: the Jest tests in `nifi-cuioss-ui/src/test/js`, the browser tests in `e-2-e-playwright` and the integration tests in `integration-testing`, reviewed at commit `35bcb05`.
+The Java unit tests are covered in xref:test-quality-java.adoc[the first test report].
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+Short names used below: a class ending in `IT` is in `integration-testing/src/test/java/de/cuioss/nifi/integration/`, "spec 06" is `e-2-e-playwright/tests/06-verify-gateway-tabs.spec.js`, a file ending in `.test.js` is in `nifi-cuioss-ui/src/test/js/`, and another JavaScript file without a path is in `nifi-cuioss-ui/src/main/webapp/js/`.
+
+Baseline: all 521 Jest cases passed locally.
+The 206 integration tests and 115 browser tests were not run for this review.
+What is said about them comes from the source and from the logs of build runs of 24 and 25 December 2026.
+
+== Verdict
+
+There is a solid core.
+The integration tests of routing, scopes, schemas, limits and request tracking send real requests with real Keycloak tokens and compare exact status codes, for request tracking also the content.
+Both suites run for every pull request that changes code, a failure blocks the merge, nothing is skipped and nothing is repeated.
+
+Around this core, many tests promise more than they prove:
+
+* Every browser test that sends a request to the gateway runs while the gateway is down, and passes.
+* 88 of the 206 integration tests are attack cases that never reach the gateway's own checks.
+* No test at any level is refused by the real validator because of the signature, the expiry or the audience of a token.
+* The accessibility suite runs 5 of 63 rules on a nearly empty page.
+* The test data of the Jest tests hides several defects of the UI that a user meets at once.
+
+== How the Jest tests were tested
+
+As described in the first report, the production code was changed on purpose in a scratch copy.
+Twelve changes were active at the same time, and all 521 tests stayed green.
+Afterwards each of the twelve was applied alone, with the same result.
+Four other changes served as a control group (route path not saved, HTML not escaped by the central function, CSRF token never sent, invalid token shown as valid), and all four were noticed.
+A fifth change is not counted, because it had no effect: the chip input checks twice that the last entry stays (`chip-input.js:143-144`, `:253`).
+The second review applied each of the changes alone once more, with the same result.
+
+The last column says whether the browser tests would probably notice the change.
+It comes from reading them.
+
+[cols="1,6,4,2,2"]
+|===
+| No. | Change to the production code | Place | Finding | Browser tests
+
+| 40 | Claims of a token are written into the page without escaping | `token-verifier.js:91`, `:95`, `:103`, `:124`, `:127` | TQF-109 | no
+| 41 | Quotes are not escaped in attributes | `utils.js:920-921` | TQF-109 | no
+| 42 | Required roles of a route are never saved | `rest-endpoint-config.js:1605` | TQF-108 | no
+| 43 | Required scopes and the size limit are never saved | `rest-endpoint-config.js:1606`, `:1608` | TQF-108 | no
+| 44 | A disabled route is saved as enabled | `rest-endpoint-config.js:1603` | TQF-108 | no
+| 45 | After a rename the old route stays active | `rest-endpoint-config.js:1955` | TQF-108 | no
+| 46 | A removed route is not removed in NiFi | `rest-endpoint-config.js:2017` | TQF-108 | yes, by accident
+| 47 | Text fields lose the class by which both editors find them, so every field reads as empty | `context-help.js:131` | TQF-118 | yes
+| 48 | The client secret is not sent | `endpoint-tester.js:522` | TQF-117 | no
+| 49 | The CSRF token is sent for POST only, not for PUT and DELETE | `api.js:185` | TQF-117 | yes, in a browser with a login cookie
+| 50 | All three exports of the metrics page are empty | `metrics.js:342`, `:355`, `:396` | TQF-115 | no
+| 51 | The token to be checked is not sent | `token-verifier.js:56` | TQF-117 | yes
+|===
+
+== Major findings
+
+[[_tqf_101]]
+=== TQF-101 — Every browser test that sends a request to the gateway runs while the gateway is down, and passes
+
+* Severity: MAJOR | Category: false feeling of security | Evidence: executed (logs of seven build runs)
+* Location: spec 06 `:1109-1141`, `:1143-1191`, `:1298-1342`, `:1344-1389`; cause `:1013-1075`; `e-2-e-playwright/utils/test-assertions.js:11-28`
+
+The test "should show modified badge after editing a persisted route" saves a new route, opens it and saves it a second time.
+The clean-up happens only after the last test of the file.
+The route brings a new relationship that is connected to nothing.
+The gateway announces it to NiFi when it starts after the first save (`RestApiGatewayProcessor.java:293`, `:735-753`), so NiFi refuses the start after the second one.
+This is the defect described in xref:code-review-ui.adoc#_ui_102[UI-102], and the suite runs into it itself.
+From then on the log of the NiFi container (part of the artifacts of the run) shows:
+
+[source]
+----
+Cannot start RestApiGatewayProcessor[id=...] because Processor is currently not valid (Validation State is INVALID: ['Relationship e2e-modify-test' is invalid because Relationship 'e2e-modify-test' is not connected to any component and is not auto-terminated]). Will continue trying to start.
+UI-135: Gateway not reachable for processor ... — embedded server is down (processor stopped?)
+----
+
+Four tests press "Send Request" after that and get "HTTP 503".
+They accept it, because their expressions match the fixed texts of the panel:
+
+[source,javascript]
+----
+expect(responseText).toMatch(/\d{3}|status|response/i);                  // valid token
+/401|expired|unauthorized|invalid|authentication|forbidden|error/i       // "expired" token
+/401|unauthorized|missing|token|authentication|forbidden|error/i         // no token
+----
+
+"Response" is the heading of the panel, and "Error" is shown for every request that failed for any reason.
+The shared check `assertNoAuthError` looks for 401 and 403, not for 503.
+The test for the refresh of the gateway's metrics gets 503 as well and passes.
+All seven sampled runs show the same picture (51581307598, 51606954377, 51787764082, 51817848623, 51853824443, 51858866643 and 51856814620).
+
+*Consequence:* the gateway could refuse valid tokens, accept requests without a token, or not start at all, and these tests would stay green.
+
+*Recommendation:* remove the route at the end of the test that creates it, with `removeGatewayRouteProperties` (`e-2-e-playwright/utils/processor-api-manager.js:1185-1315`; the button of the UI does not work in this state), and wait until the gateway answers.
+Select `/api/data` explicitly, because the order of the routes is not fixed.
+Then compare the status line exactly: "Status: 200" for GET, "Status: 202" for POST, "Status: 401" without a valid token.
+
+[[_tqf_102]]
+=== TQF-102 — The 88 attack cases of the integration tests never reach the checks of the gateway
+
+* Severity: MAJOR | Category: false feeling of security | Evidence: executed (logs of six complete runs)
+* Location: `RestApiGatewayIT.java:223-279`; `AttachmentFlowIT.java:290-348`
+
+The comment at `RestApiGatewayIT.java:246-248` says that "the security pipeline rejects the adversarial value (400) or the router declines to match it (404)".
+Neither happens.
+REST Assured encodes each attack text as one path segment, so every request contains `%2F`, `%25` or `%5C`.
+Jetty refuses such a path with 400 before the gateway sees it.
+
+The gateway writes the message `REST-109` for every input that it refuses itself.
+The logs of six complete integration runs do not contain it once.
+The checks for "not 401 and not 403" in the same tests can therefore never fail.
+
+The same attack lists have the same weakness in the unit tests; see xref:test-quality-java.adoc#_tqj_101[TQJ-101].
+There it was shown by experiment that the path and header checks can be removed without a red test.
+
+*Consequence:* 43 percent of the integration tests prove one thing: Jetty's default setting refuses encoded separators.
+
+*Recommendation:* keep one test for Jetty's behavior.
+Send the attack texts as query values, where Jetty lets them through, and check who refused: the problem document of the gateway with "Request rejected", or the counter `nifi_gateway_http_security_events_total`.
+In a trial the gateway refused 43 of the 44 texts this way.
+As header values it accepts them all, so a header test needs other texts: one that is longer than 1,024 characters and one with a character outside ASCII.
+
+[[_tqf_103]]
+=== TQF-103 — The tests for a wrong signature only prove that an unknown issuer is refused
+
+* Severity: MAJOR | Category: misleading tests, missing negative test | Evidence: executed (logs), source
+* Location: `NiFiFlowPipelineIT.java:106-136`; `RestApiGatewayIT.java:628-645`; `e-2-e-playwright/tests/03-verify-token-verification-tab.spec.js:115-157` with `e-2-e-playwright/utils/keycloak-token-service.js:98-104`; the same claim in `IntegrationTestSupport.java:86` and `integration-testing/README.adoc:118`, `:230`
+
+The two integration tests send a token of a second Keycloak realm.
+This realm has another signing key, but also another issuer name.
+The validator looks for the issuer first and stops there:
+
+[source]
+----
+TokenSheriff-114: No configuration found for issuer: https://keycloak:8443/realms/other_realm
+----
+
+The signature is never looked at.
+The browser test sends a fixed token "with an invalid signature" and stops at the same place, because its issuer is unknown as well.
+In the logs of six complete runs the validator gives only two reasons for a refusal: unreadable token and unknown issuer.
+The unit tests do not close the gap, because they work with a stand-in; see xref:test-quality-java.adoc#_tqj_102[TQJ-102].
+
+*Consequence:* if a change ever switched off the signature check, every test in the repository would stay green.
+Anybody could then write a token with any role.
+
+*Recommendation:* take a valid token, change one character in the middle of the signature, and in a second case one claim.
+Do not take the last character: some of its bits are not used, and in a trial 15 of 63 replacements were still accepted.
+Expect 401 from the gateway and `AUTH-006` from the processor.
+No new test data is needed.
+Rename the existing tests to "unknown issuer"; the case is worth keeping.
+
+[[_tqf_104]]
+=== TQF-104 — No test gets as far as the check for expiry, start time, audience or algorithm
+
+* Severity: MAJOR | Category: missing negative tests | Evidence: source (search over all tests)
+* Location: `e-2-e-playwright/tests/03-verify-token-verification-tab.spec.js:158-199` with `e-2-e-playwright/utils/constants.js:255-257`; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/JwtVerificationServletTest.java:177-194`; `integration-testing/src/main/docker/nifi/conf/flow.json:2655-2659`
+
+* *Expired.*
+The browser test "should display token expiration status" uses the unknown issuer `test-issuer` and accepts `/expired|invalid/i`.
+The validator refuses this token because of its issuer, before it looks at the time.
+The servlet test sends the text `expired-token` to a stand-in that answers with a prepared sentence.
+* *Wrong audience.*
+The check is off if no audience is configured (`IssuerConfigurationParser.java:217-222`), and the test environment configures none.
+* *Unsigned* (`alg: none`).
+Tested only against a stand-in that refuses everything.
+* *Not yet valid, key server not reachable, change of keys.*
+There is no test at all.
+
+Two unit tests look like an outage of the key server but are none (`nifi-cuioss-processors/src/test/java/de/cuioss/nifi/processors/auth/MultiIssuerJWTTokenAuthenticatorTest.java:420-438`, `JwtVerificationServletTest.java:301-320`).
+They let the stand-in throw an exception that the real service throws only if it is disabled, missing or without an issuer.
+
+*Consequence:* the names of the existing tests suggest that these cases are covered, so the gap is easy to overlook.
+A new version of the library that no longer checks one of these points would turn nothing red.
+(If the project itself lost the audience setting, a unit test of the parser would notice it.)
+
+*Recommendation:* one unit test class with the real `StandardJwtIssuerConfigService`, a key file and generated tokens covers most cases without Docker.
+At the integration level, a Keycloak client with a short token lifetime gives a genuine expired token.
+The test has to wait more than a minute longer than this lifetime, because the validator accepts a token for 60 more seconds.
+A second issuer with an address that does not answer proves that the gateway fails closed.
+
+[[_tqf_105]]
+=== TQF-105 — The browser tests of the issuer editor confirm a save that has no effect
+
+* Severity: MAJOR | Category: test approves a defect | Evidence: source, executed (the defect)
+* Location: `e-2-e-playwright/tests/01-verify-configuration-tab.spec.js:72-577`
+
+All eight tests of this file use the Configuration tab of the JWT authenticator.
+This tab stores the issuers on the wrong component, and the processor becomes invalid; see xref:code-review-ui.adoc#_ui_101[UI-101].
+The tests check only the message "saved successfully" and that the form still shows what was typed.
+Nobody reads the configuration back or uses a token of the new issuer.
+
+* For a duplicate name the test accepts both results: "Either the UI prevents the duplicate (error) or allows it (success). Both are acceptable" (`:550-553`).
+Today the second issuer overwrites the first.
+* One test confirms the save of an inline key set, which the server does not support.
+* The tab that writes to the right component, "Issuer Configuration" of the gateway, has no browser test.
+It cannot save either while the gateway runs; see xref:code-review-ui.adoc#_ui_114[UI-114].
+
+A failing restart cannot show up either, because a self-test has stopped the processor before; see <<_tqf_121,TQF-121>>.
+
+*Consequence:* the suite reports the main configuration path as working, although it stops the processor.
+
+*Recommendation:* after "Save Issuer", read the processor from NiFi, expect it to be valid, and check a token of the new issuer.
+This test should fail today.
+
+[[_tqf_106]]
+=== TQF-106 — The accessibility suite runs 5 of 63 WCAG rules on a nearly empty page
+
+* Severity: MAJOR | Category: false claim, checks that cannot fail | Evidence: executed (rule list of axe-core 4.14.1), source
+* Location: `e-2-e-playwright/utils/accessibility-helper.js:10-13`, `:344-351`, `:428-438`, `:456-474`, `:583-599`; `e-2-e-playwright/tests/accessibility-wcag-compliance.spec.js:231-298`, `:340-382`, `:431-462`; `e-2-e-playwright/tests/07-verify-context-help.spec.js:202-215`
+
+The suite is called "WCAG 2.1 Level AA Compliance", and three documents repeat this claim (`doc/architecture/standards.adoc:28-29`, `e-2-e-playwright/README.adoc:69`, `:272`, `e-2-e-playwright/docs/accessibility-testing-guide.adoc:8`).
+The selection of rules leaves out level A completely:
+
+[source,javascript]
+----
+const WCAG_TAGS = ["wcag2aa", "wcag21aa", "best-practice"];
+----
+
+A rule for level A has the tag `wcag2a` or `wcag21a`, and asking for AA does not include it.
+Of the 63 rules for WCAG 2.0 and 2.1, levels A and AA, five run: contrast, language of parts, zoom, autocomplete and text spacing.
+(The "best-practice" rules that also run are not part of WCAG.)
+None of the 58 level A rules runs, so axe does not look at labels, button names, alternative texts or ARIA attributes.
+The guide says that axe covers labels, alternative texts and ARIA attributes (`:86-93`).
+The suite has checks of its own for these three, but on this page they find one text field and no picture.
+
+The page is nearly empty: four tabs, a heading, a sentence and a button.
+An open form, the other tabs and the whole gateway UI are never scanned by this suite.
+
+Several checks cannot fail:
+
+* "Color contrast and visual design" and "Dynamic content accessibility" find none of their elements and check nothing.
+* The focus check compares `styles.border` with `styles.borderColor`, two texts that always differ.
+* A hidden component and an error during the check count as passed.
+* The keyboard check passes as soon as one element can have the focus.
+
+The only scan with level A rules covers one tab of the gateway.
+It switches off the rule for button names because of a menu button of NiFi, and the rule for labels because of a "NiFi property-export textarea".
+This text area does not belong to NiFi, it is part of this project (`rest-endpoint-config.js:79`) and has no label.
+
+*Consequence:* the violations in xref:code-review-ui.adoc[UI-140 and UI-141] exist today, and the documentation says that accessibility is verified.
+
+*Recommendation:* add the tags `wcag2a` and `wcag21a`, scan every tab with an open form, and limit the scan to the frame of the custom UI instead of switching rules off.
+
+[[_tqf_107]]
+=== TQF-107 — The tests of the attachment window prove the test flow and hide that `attachments-timeout` has no effect
+
+* Severity: MAJOR | Category: false claim | Evidence: source (the integration tests), executed (a late upload to the gateway)
+* Location: `AttachmentFlowIT.java:201-243`; `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest/handler/AttachmentsEndpointHandler.java:226-229`; `integration-testing/src/main/docker/nifi/conf/cui-nifi-extensions.properties:69-80`
+
+The gateway writes the configured time into a FlowFile attribute and does nothing else with it.
+In the test, a `Wait` processor with the fixed value "3 sec" ends the waiting state, followed by a processor that writes `PROCESSED`.
+The comment of the control test says the opposite: "This is what proves the expiry is driven by the route's own window".
+The other route simply waits in another processor with a fixed value of 30 seconds, although 60 seconds are configured.
+
+The documentation promises that later uploads are refused with 409 (`doc/reference/attachments-api.adoc:118-120` together with `:82-84`).
+The code accepts them with 202, because the state is `PROCESSED`.
+A test for this review, with the gateway in NiFi's test runner, confirms that the gateway enforces no limit of its own: with one second configured, an upload 3.5 seconds after the request got 202.
+No integration test uploads anything after the window has closed.
+A unit test does and gets its 409 (`nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/handler/AttachmentsEndpointHandlerTest.java:418-437`), but it sets the state `PROCESSING` by hand, and neither the gateway nor the test flow ever writes this state.
+The configuration of the test environment describes the truth: the gateway only publishes the value, and the flow has to do the rest (`cui-nifi-extensions.properties:69-78`).
+
+*Consequence:* the test names confirm a feature that does not exist.
+A client that uploads too late receives 202, although the parent request has already been processed without the attachment.
+xref:documentation-review.adoc#_doc_105[DOC-105] describes the wrong promise in the documents.
+
+*Recommendation:* first decide whether the gateway enforces the time or the documentation describes it as a hint for the flow.
+Then add the missing half: a late upload that expects 409 in the first case and 202 in the second.
+
+[[_tqf_108]]
+=== TQF-108 — The Jest tests do not check what the route editor saves
+
+* Severity: MAJOR | Category: security-relevant gap in the main configuration tool | Evidence: executed
+* Location: `rest-endpoint-config.test.js:598-620`, `:678-696`, `:801-824`; production `rest-endpoint-config.js:1600-1621`, `:1931-1971`, `:2009-2063`
+
+The editor has 148 tests, the most of all modules.
+They check the display, the validation and the export text in detail, but only a few look at the values that go to NiFi: path, schema, tracking mode and timeout.
+Access mode, methods, roles, scopes, the "enabled" switch, the size limit, the connection name and the attachment limits of a saved route are never checked.
+The removal test counts the rows of the table and does not look at the request.
+A rename, a failed save and a failed removal of a route are never executed.
+
+Changes 42 to 46 above show the effect.
+The browser tests do not close the gap: they create a route with name, path and one method, and check the table.
+
+*Consequence:* after such a change the operator enters `ADMIN`, sees it again in the form and in the export text, but every valid token opens the route.
+Nothing turns red.
+
+*Recommendation:* one test that compares the complete saved values with an exact object, once with all fields set and once with all cleared.
+Then one test each for rename, removal, failed removal and failed save.
+
+[[_tqf_109]]
+=== TQF-109 — Escaping is switched off in the tests of all modules that write into the page
+
+* Severity: MAJOR | Category: missing security tests (cross-site scripting) | Evidence: executed
+* Location: `token-verifier.test.js:20`, `issuer-config.test.js:26`, `metrics.test.js:18`, `:110`, `rest-endpoint-config.test.js:67-68`, `context-help.test.js:15`, `:253`, `auth-mode-chip-input.test.js:18`, `method-chip-input.test.js:18`
+
+Eight of the twelve test files replace the whole module `utils.js` and turn the escaping function into one that returns its input:
+
+[source,javascript]
+----
+utils.sanitizeHtml.mockImplementation((s) => s);
+----
+
+A forgotten call can therefore not be noticed.
+All escaping calls were removed from one module at a time, six modules in total, and all 521 tests stayed green each time.
+The most exposed place is the error text in the token view (`token-verifier.js:103`): it repeats the issuer of a refused token, and such a token may come from anyone.
+The function for attributes, `sanitizeAttr`, has no test at all (change 41).
+
+The production code escapes correctly today, and the content security policy forbids inline scripts.
+Two tests look at that policy, but only at its beginning; see xref:test-quality-java.adoc#_tqj_106[TQJ-106].
+
+*Consequence:* both lines of defense can break without a red test.
+
+*Recommendation:* replace only `api.js` in the tests and let the modules use the real `utils.js`.
+Add one text with markup per module that writes into the page, and assert that no element was created.
+
+[[_tqf_110]]
+=== TQF-110 — The test data of the Jest tests hides defects that a user meets at once
+
+* Severity: MAJOR | Category: tests that pin or hide defects | Evidence: source; the defects were executed
+* Location: see the table
+
+[cols="4,5,2"]
+|===
+| Test | What it expects or replaces | Hides
+
+| `rest-endpoint-config.test.js:2205-2224`, `:2433-2441` | Empty roles and scopes are saved as empty text | xref:code-review-ui.adoc#_ui_103[UI-103]
+| `app.test.js:327-352` | Checks that the issuer editor starts, not which component it changes | xref:code-review-ui.adoc#_ui_101[UI-101]
+| `rest-endpoint-config.test.js:2494-2591` | Routes from the file are displayed, but never saved | xref:code-review-ui.adoc#_ui_104[UI-104]
+| `api.test.js:613-633` | A controller service without a state accepts every change | xref:code-review-ui.adoc#_ui_114[UI-114]
+| `issuer-config.test.js:33` | The final check always says "valid" | xref:code-review-ui.adoc#_ui_109[UI-109]
+| `metrics.test.js:100-104`, `:183-193` | Event names in capital letters, which the server never sends | xref:code-review-ui.adoc#_ui_131[UI-131]
+| `api.test.js:430-476` | The gateway starts again although a new relationship is not connected | xref:code-review-ui.adoc#_ui_102[UI-102]
+| `auth-mode-chip-input.test.js:53-54`, `:84`, `:91` | "Bearer" and "None" together are accepted | xref:code-review-ui.adoc#_ui_123[UI-123]
+| `issuer-config.test.js:138-147` | A failed request shows a sample issuer | xref:code-review-ui.adoc#_ui_111[UI-111]
+|===
+
+97.1 percent of the JavaScript lines are covered, and none of these defects is noticed.
+The authors of the browser tests know the behavior of NiFi in the seventh row: `e-2-e-playwright/utils/processor-api-manager.js:1038-1061` works around it.
+
+*Consequence:* nobody notices the defects, and a repair is not protected either.
+In a trial, a simple repair turned a test red in four rows (empty roles, event names, open relationships, sample issuer), and whoever sees that may take the repair for a mistake.
+In three rows (issuer editor, routes from the file, final check) nothing turned red, neither for the defect nor for its repair.
+In the other two it depended on the kind of repair.
+
+*Recommendation:* take the test data from real answers of NiFi and of the servlets.
+Keep one sample answer per endpoint in a file that a Java test checks and the Jest tests use.
+
+[[_tqf_116]]
+=== TQF-116 — A forged local address is not tested, although it could open all management endpoints
+
+* Severity: MAJOR | Category: missing negative tests, security | Evidence: executed (first point), source
+* Location: `GatewayRequestHandler.java:411-421`; `RestApiGatewayIT.java:901-1013`; `CustomUIEndpointsIT.java:297-338`; `integration-testing/src/main/docker/nifi/conf/flow.json:968-970`
+
+* *Forged sender.*
+With `trusted-proxies` the gateway takes over the address from `X-Forwarded-For`, whoever sends it; see xref:code-review-rest-gateway.adoc#_gw_115[GW-115].
+The check for local callers rightly ignores it and uses the address of the connection (`RequestUtils.java:53-58`).
+No test at any level sends `X-Forwarded-For: 127.0.0.1` to an endpoint that is open for local callers.
+In a trial this check used the forwarded address, and all unit tests of the handlers stayed green.
+Metrics, status and attachments would then be open to anybody who sends this header.
+* *No login.*
+Every request of the tests to the servlets of the UI carries a NiFi login.
+`JwksValidationServlet.java:372-375` relies on NiFi refusing everybody else, and no test proves it.
+
+*Recommendation:* add an integration test that calls `/metrics` without a token and with the forged header, and expects 401.
+A unit test cannot show this, because it always calls from the local address.
+Add a second one that calls each UI endpoint with a valid `X-Processor-Id` but without a login.
+Without this header the project's own filter answers with 400 before NiFi checks the login.
+Write the first test before the check for local callers is changed, as xref:code-review-rest-gateway.adoc#_gw_105[GW-105] recommends.
+
+== Minor findings
+
+[[_tqf_111]]
+=== TQF-111 — No test lets a token with the required role through the gateway
+
+* Severity: MINOR | Category: missing positive test | Evidence: executed (unit tests), source (integration tests)
+* Location: `RestApiGatewayIT.java:666-680`; `integration-testing/src/main/docker/keycloak/oauth_integration_tests-realm.json:62-73`
+
+The route `/api/admin` requires the role `ADMIN`.
+The test realm has only the roles `user` and `read`, so nobody can ever pass.
+The check itself is shared with the JWT processor, and is tested there with a present role.
+But if the gateway changed the required role on its way from the route property to this check, for example its case, every such route would answer 403 to everybody, and the test for the missing role would stay green.
+The unit tests do not notice either if the gateway refuses every token with the right role (change 15 in xref:test-quality-java.adoc#_tqj_104[TQJ-104]).
+They only check that the role is read correctly from the route property (`RouteConfigurationParserTest.java:127-133`).
+For scopes there is a pair of tests (`RestApiGatewayIT.java:717-741`).
+
+*Recommendation:* let one route require `read` and test both sides: `testUser` has this role, `limitedUser` has not.
+The relationship of a new route must be terminated in `flow.json.gz`, otherwise the gateway does not start.
+
+[[_tqf_112]]
+=== TQF-112 — JavaScript errors in the UI never fail a browser test, although the README lists their detection as automatic
+
+* Severity: MINOR | Category: check without effect | Evidence: source
+* Location: `e-2-e-playwright/utils/critical-error-detector.js:242-276`, `:434-469`; `e-2-e-playwright/fixtures/test-fixtures.js:31`, `:114`, `:195`; `e-2-e-playwright/README.adoc:247-253`
+
+The fixtures collect uncaught errors for every test and never look at them.
+Only three self-tests do (`self-critical-errors.spec.js:112-155`, `:157-198`, `:224-262`), and none of them opens the custom UI.
+"Accessibility helper injection", also listed as automatic, does not exist.
+
+*Recommendation:* call the existing method `failTestOnCriticalErrors()` in the `page` fixture after each test.
+In seven sampled runs no uncaught error was recorded, so this would turn nothing red today.
+
+[[_tqf_113]]
+=== TQF-113 — The key set tests in the browser accept a refusal as success, and do not see why a path is refused
+
+* Severity: MINOR | Category: weak assertions | Evidence: source, executed (logs)
+* Location: `e-2-e-playwright/tests/02-verify-jwks-validation.spec.js:39-79`, `:111-147`, `:185-228`, `:329-359`, `:383-417`; `CustomUIEndpointsIT.java:214-242`
+
+* The positive test accepts `/OK|valid|success|key/i`. "Invalid" contains "valid", and most error messages contain "keys".
+* The test for a permitted local address waits for a text that is not empty.
+The field already contains a hint, and a click replaces it with "Testing...".
+In five of seven sampled runs NiFi answered only after the test had ended, so the test judged this interim text.
+The answer was an error in all seven runs.
+* The tests for forbidden paths accept any text with "error" or "not found".
+A missing file gives the same texts, also without the path restriction.
+* In the integration tests, `https://example.com/...` is refused also if the build server has no internet, and `/nonexistent/path/jwks.json` is refused because of the path restriction, not because it does not exist.
+
+The server side is covered well by unit tests, which is why this is only MINOR.
+
+*Recommendation:* wait until "Testing..." is gone, and compare the complete text.
+
+[[_tqf_114]]
+=== TQF-114 — No integration test looks at what the gateway hands over to the flow
+
+* Severity: MINOR | Category: missing test between the modules | Evidence: source
+* Location: `RestApiGatewayIT.java:119-143`, `:182-221`, `:517-568`; `AttachmentFlowIT.java:480-519`
+
+* The gateway answers before it creates a FlowFile.
+The FlowFiles of most routes end in a log processor that no test reads.
+Body, path parameters, query parameters and token attributes are checked only by unit tests with NiFi's test runner (`RestApiGatewayProcessorTest.java:269-330`, `:389-471`).
+* The two tests for `/api/items/{itemId}` differ only in random values, and neither checks that the value arrives anywhere.
+* "should transition through full lifecycle: COLLECTING_ATTACHMENTS → PROCESSING → PROCESSED" never checks `PROCESSING`.
+The gateway sets `PROCESSED` before it answers the upload, so the test passes even if the waiting request is never released.
+* In the test flow, both exits of each `Wait` processor lead to the same place, and `replaceEmpty('1')` hides a missing attribute.
+
+*Recommendation:* let the flow write some attributes of a FlowFile into the status entry, as it already does for the error text, and read them back.
+Let the two exits write different texts.
+
+[[_tqf_115]]
+=== TQF-115 — Almost no test looks at the numbers of the metrics
+
+* Severity: MINOR | Category: weak assertions | Evidence: executed (unit tests, exports), source (the others)
+* Location: `MetricsEndpointHandler.java:118`, `:133`, `:149`, `:165`, `:172`, `:180`; `RestApiGatewayIT.java:314-339`; `ManagementEndpointHandlerTest.java:169`, `:186-188`, `:214-219`; `GatewayMetricsPrometheusIT.java:89-120`; spec 06 `:1391-1528`; `metrics.test.js:283-346`
+
+* `/metrics` has three groups of numbers (token check, input checks, the gateway's own events), each as plain text and as JSON.
+Only one of these six places is protected: a unit test compares the number of expired tokens in the plain text (`:169`).
+With 0 at the other five places, all 25 tests of `ManagementEndpointHandlerTest` stay green.
+* The integration tests of `/metrics` look for names at most, and the endpoint prints these names also if there are no values.
+* In NiFi, any counter that starts with `gateway.` is enough.
+* The three Jest tests of the export check that a file was created, not what is in it (change 50).
+In the browser, only the name of one file is checked.
+* The browser test for the refresh accepts "no data", and this is what it gets, because the gateway is down (<<_tqf_101,TQF-101>>).
+* The message for a stopped gateway is never executed by a Jest test.
+
+That refused requests are counted is covered by unit tests (`GatewayRequestHandlerTest.java:470`, `:486`, `:499`; `RestApiGatewayProcessorTest.java:853-917`).
+
+*Consequence:* `/metrics` could report 0 for everything that the input checks and the gateway itself refuse, and nothing would turn red.
+The metrics page of the UI reads the JSON form (`GatewayProxyServlet.java:233`), where the numbers of the token check are not protected either.
+
+*Recommendation:* read the counters, send one refused request, and expect the matching counter to grow.
+
+[[_tqf_117]]
+=== TQF-117 — Jest tests that check less than their name says
+
+* Severity: MINOR | Category: weak assertions | Evidence: executed (the seven points marked with a change number or "tried"), source (the others)
+* Location: see the list
+
+* `token-verifier.test.js:71-89` "should call verifyToken API" never checks the call (change 51).
+* `token-verifier.test.js:213` looks for the class `claims-table`, which exists nowhere. The real class is `token-claims`.
+* `api.test.js:883-908` checks the CSRF token for POST only (change 49).
+* `endpoint-tester.test.js:949-967` "should stop previous countdown on re-fetch" passes also if nothing is stopped (tried).
+* `endpoint-tester.test.js:622-637` and `:697-715` check neither the issuer that is sent nor the error text, and no test checks the client secret (change 48).
+* `metrics.test.js:371-378` checks that three elements are missing that no longer exist in the code.
+* `metrics.test.js:87-93` "should cleanup interval" checks only that nothing is thrown. An interval that is never cleared is not noticed (tried).
+* `rest-endpoint-config.test.js:1267-1289` and `:1474-1495` loop over a filtered list and pass if it is empty.
+* `issuer-config.test.js:211-222`, `:684-705` and `:744-765` check only that some error was shown.
+* `auth-mode-chip-input.test.js:209-219` tests the arrow keys and checks only that the list is open. An arrow key up without any effect is not noticed (tried).
+* `utils.test.js:184-200` checks the types of the log functions and that nothing is thrown. Log functions that write nothing are not noticed (tried).
+
+*Recommendation:* in most cases one exact `toHaveBeenCalledWith` or one exact text is enough.
+
+[[_tqf_118]]
+=== TQF-118 — Test data and helpers are copies that have moved away from the original
+
+* Severity: MINOR | Category: outdated test data | Evidence: executed (first two points), source (the third)
+* Location: `nifi-cuioss-ui/src/test/js/test-helpers.js:19-80`; `rest-endpoint-config.test.js:72-86`, `:2088-2098`, `:3106-3139`
+
+* `createFormField`, `buildOriginBadge` and `buildActionButton` are rebuilt inside the tests.
+The tests check the copy.
+If the real function loses the class name by which the editors read their fields, all tests stay green.
+* The test for a lost attachment timeout says that it protects the value from the `/config` answer.
+It does not prepare such an answer, so the editor takes its fall-back, and the repaired line is not executed.
+If the editor ignores the timeout from the answer (`rest-endpoint-config.js:730`), all 148 tests of the file stay green.
+* Ten samples describe the methods of the built-in endpoints as text, while the servlet sends a list.
+They contain an endpoint `config` that does not exist and leave out `attachments`, the only one with POST.
+That is why nobody noticed that the editor prints "GET" for every endpoint (`rest-endpoint-config.js:425`).
+
+*Recommendation:* use the real helpers; they have no side effects.
+In a trial with the real `createFormField`, all 148 tests of `rest-endpoint-config.test.js` passed, and change 47 then turned 44 of them red.
+
+[[_tqf_120]]
+=== TQF-120 — The Jest limits apply only to the sum of all modules
+
+* Severity: MINOR | Category: quality gate | Evidence: source, executed (coverage data)
+* Location: `nifi-cuioss-ui/package.json:69-92`
+
+`issuer-config.js` reaches 69.9 percent of its branches and `auth-mode-chip-input.js` 50 percent.
+Both pass the limit of 75, because other modules balance them.
+`app.js` has its own limits: a lower one for branches (60) and higher ones for the rest.
+Without `collectCoverageFrom`, a new module that no test loads does not appear in the figures at all.
+
+*Recommendation:* add `collectCoverageFrom` and a limit per file.
+Three files need more tests first: the two above and `nifi-common-init.js` (66.7 percent of its functions, limit 78).
+
+[[_tqf_121]]
+=== TQF-121 — Some browser tests check texts and addresses that do not exist, and one self-test stops the authenticator
+
+* Severity: MINOR | Category: test isolation, outdated tests | Evidence: source, executed (logs)
+* Location: `e-2-e-playwright/tests/self-processor-advanced.spec.js:23-24`; `e-2-e-playwright/tests/self-critical-errors.spec.js:75-198`; `e-2-e-playwright/tests/02-verify-jwks-validation.spec.js:361-381`
+
+* `self-processor-advanced.spec.js` stops the JWT authenticator before its only test and never starts it again.
+The specs 01 to 05, a part of spec 07 and the accessibility tests then work with a stopped authenticator.
+The gateway is not affected.
+* The test for a hanging UI looks for "Loading JWT Validator UI...".
+The real text is "Loading Component UI..." (`index.html:29`), and the test never opens the custom UI.
+Another test looks for errors of RequireJS, which is not used.
+* The test for the security headers calls the relative address `component-info`, gets a "404 Not Found" page, and checks the headers of that page.
+`CustomUIEndpointsIT.java:346-358` does it right.
+
+18 of the 115 browser tests check NiFi itself or the test helpers.
+That is a useful gate, but it is no coverage of this product.
+
+*Recommendation:* remove the stop, use the real texts, and let the test for the headers call `nifi-api/processors/jwt/component-info` with a processor ID and check status 200 first.
+
+[[_tqf_123]]
+=== TQF-123 — Names, comments and conditions that mislead
+
+* Severity: MINOR | Category: misleading tests | Evidence: source
+* Location: see the table
+
+[cols="4,4,4"]
+|===
+| Place | It says | It does
+
+| Spec 06 `:948-1011` | "should show new badge after adding a route" | Expects the origin `persisted`
+| Spec 06 `:1013-1075` | "should show modified badge", "the act of saving marks it modified" | Expects the origin `persisted`
+| `03-verify-token-verification-tab.spec.js:330-381` | "... and show restricted role claims" | Never looks at the roles
+| `02-verify-jwks-validation.spec.js:5-7` | Local addresses are blocked | The test environment permits them (`:42-50`)
+| `self-processor-advanced.spec.js:43-48` | "Should handle gracefully without throwing" | `.rejects.toThrow()`
+| `CustomUIEndpointsIT.java:184-197` | "should return 400" | Expects 200 with `valid=false`
+| `KeycloakRealmConfigIT.java:56` | "cross-realm tokens are rejected" | Compares key identifiers only
+| `AttachmentFlowIT.java:218-243` | The route's own window drives the expiry | See <<_tqf_107,TQF-107>>
+|===
+
+The specs pass a time limit to `isVisible` nine times, but Playwright ignores this option: the check looks once and returns at once.
+The confirmation dialogs are created in the same step as the click, so from the source this causes no unstable tests.
+But a dialog that does not appear at all is not noticed in spec 01, because the clean-up is then skipped silently.
+In spec 06, the only assertion on the port setting stands behind such a condition (`:141-147`), and it looks only for the label "Listening Port", not for the number.
+
+*Recommendation:* rename the tests, and use `await expect(...).toBeVisible()` for elements that must appear.
+
+[[_tqf_124]]
+=== TQF-124 — Smaller gaps in good Jest tests
+
+* Severity: MINOR | Category: missing edge cases | Evidence: source, executed (four of the gaps)
+* Location: `api.test.js`, `metrics.test.js`, `utils.test.js`
+
+* No test lets a load, a save or a check fail with 401 because the NiFi session has expired. This gap is small: failing with a general error is tested, and the code has no branch of its own for 401.
+* A failing restart after a save is only logged (`api.js:390`), and no test covers it.
+* A CSRF cookie with `=` in its value has no test (`api.js:143-147`).
+* The shared dialog is tested for "yes", "Cancel", Escape and a click beside it, but `confirmRemoveRoute` has no test at all.
+* `validateUrl` has no test with user information, an IPv6 address or a length of exactly 2,048 and 2,049 characters, and `validateIssuerName` none with 100 and 101 characters or with a dot.
+* `chip-input.js` has no test file of its own.
+The tests of its two users cover it, except for the arrow key up.
+
+== Observations
+
+[[_tqf_119]]
+=== TQF-119 — The Jest tests wait on the real clock at 142 places, although only one test needs it
+
+* Severity: INFO | Category: maintainability | Evidence: executed
+* Location: `issuer-config.test.js` (53), `endpoint-tester.test.js` (45), `metrics.test.js` (33), `token-verifier.test.js` (9), `app.test.js` (1), `rest-endpoint-config.test.js` (1 helper)
+
+The pattern is `+await new Promise((r) => setTimeout(r, 10))+`, 111 times with 10 and 27 times with 50 milliseconds.
+One of the places is a helper that is called 78 times, so a full run waits 219 times, about 3.4 seconds in total.
+In a trial with all waits set to 0, 313 of the 314 tests in these files stayed green, so the waits cost only time.
+The exception is the test for the automatic refresh (`metrics.test.js:129-135`).
+
+`endpoint-tester.test.js:946` switches the clock back inside the test.
+If this test fails, the next four fail as well, which makes the search for the cause harder.
+
+*Recommendation:* switch the clock back in `afterEach`, as `api.test.js:58-60` does.
+
+[[_tqf_122]]
+=== TQF-122 — The README calls the integration tests read-only, but they write into one shared flow
+
+* Severity: INFO | Category: test isolation, documentation | Evidence: source, executed (six build runs)
+* Location: `integration-testing/README.adoc:298`; `RestApiGatewayIT.java:543-555`; `integration-testing/src/main/docker/nifi/conf/flow.json:1286`
+
+The README says: "All tests are read-only against shared containers, so parallel execution is safe".
+In fact they create requests, attachments and status entries in one shared flow.
+Today this does no harm, but only because the flow sets a "Wait Penalty Duration" of 1 second.
+Without it, an upload that never gets an attachment would hold back all later ones, also those of other test classes.
+Only a comment in `RestApiGatewayIT` says so.
+
+*Recommendation:* correct the sentence and name the setting on which parallel runs depend.
+
+[[_tqf_125]]
+=== TQF-125 — Comments and settings of the browser suite
+
+* Severity: INFO | Category: consistency | Evidence: source
+
+* `playwright.config.cjs:20-29` justifies `--disable-web-security` with a "cross-origin NiFi iframe".
+The UI comes from the same host and port as NiFi.
+The comment also says that the integration tests cover cross-origin behavior, but none of them sends an `Origin` header.
+* The Maven run passes `--reporter=dot`, which replaces the configured reporters.
+The files `test-results.json` and `junit-results.xml` that the README promises are therefore not written.
+* `npm test` runs the self-tests twice, and `test:no-precheck` does not skip them, because the other projects depend on them.
+* On a developer machine the documented commands can test an old build; see xref:build-ci-container-review.adoc#_bld_101[BLD-101].
+* The guides of the suite describe fixtures and files that do not exist; see xref:documentation-review.adoc[the documentation review].
+
+== Authentication and authorization: what is proven
+
+"Real" means that the validator of the product sees such a token.
+"Stand-in" means that a test double returns a prepared result, whatever token arrives.
+
+[cols="3,5,4,2"]
+|===
+| Case | Integration or browser test | Unit test | Result
+
+| Valid token | `RestApiGatewayIT:119-143`, `NiFiFlowPipelineIT:75-103`, `CustomUIEndpointsIT:135-152` | real: `JwtValidationServiceTest:539-582` | proven
+| No token | all built-in endpoints, 4 of 9 routes, the flow on port 7777 | several | proven
+| Unreadable token | `RestApiGatewayIT:155-164`, `NiFiFlowPipelineIT:191-209` | real: `StandardJwtIssuerConfigServiceTest:247-260` | proven
+| Unknown issuer | `RestApiGatewayIT:628-645`, `NiFiFlowPipelineIT:112-135` | - | proven, under another name
+| Wrong key for a known issuer | - | stand-in | *not proven*
+| Changed content or signature | - | stand-in | *not proven*
+| Unsigned (`alg: none`) | - | stand-in | *not proven*
+| Expired | - | stand-in | *not proven*
+| Not yet valid | - | - | *no test*
+| Wrong audience | - | stand-in | *not proven*
+| Key server not reachable | - | - | *no test*
+| Change of keys | - | - | *no test*
+| Role missing | `NiFiFlowPipelineIT:144-166`, `RestApiGatewayIT:669-679` | yes | proven
+| Role present | JWT processor: `NiFiFlowPipelineIT:75-103` | shared check only: `AuthorizationValidatorTest:101-117` | *gateway not proven*
+| Scope missing and present | `RestApiGatewayIT:717-741` | gateway: missing only; shared check: both | proven for the gateway
+| Route without authentication | `RestApiGatewayIT:693-715` | yes | proven
+| Local caller on a management endpoint | `CustomUIEndpointsIT:449-457` | `ManagementEndpointHandlerTest:191-200` | proven
+| Forged `X-Forwarded-For` as local caller | - | - | *no test*
+| UI endpoints without a NiFi login | - | - | *no test*
+|===
+
+== Test files in detail
+
+=== Integration tests
+
+[cols="3,4,4,3"]
+|===
+| Class (cases) | Positive | Negative | Verdict
+
+| `RestApiGatewayIT` (100, 44 of them attack texts) | valid token, scope present, open route, valid bodies, status after a POST | 401 on three built-in endpoints and three routes, 403, 404, 405, 413 one byte over the limit, 422, malformed trace ID | adequate; routing, scopes and tracking strong, schema without a check which rule failed, attack cases without value
+| `AttachmentFlowIT` (60, 44 of them attack texts) | upload, up to five attachments, parent and link | 401, unknown parent, 405, sixth attachment, parent without attachments | adequate; expiry and release weak
+| `NiFiFlowPipelineIT` (5) | valid token with role, exact attributes | missing role, no token, unreadable token, unknown issuer | strong, one wrong name
+| `CustomUIEndpointsIT` (29) | valid token, key set as content, address and file, proxy call | empty key set, missing and unknown processor, 405, forged host | adequate
+| `KeycloakRealmConfigIT` (8) | roles, issuer names, logins of the test realms | missing role, refused client login | adequate as a check of the test data
+| `GatewayMetricsPrometheusIT` (2) | any gateway counter reaches NiFi | - | adequate for the bridge, weak for the counters
+| `NiFiProcessorMetricsIT` (2) | some FlowFiles passed | - | coverage only
+|===
+
+=== Browser tests
+
+[cols="3,5,3"]
+|===
+| Spec (cases) | What it proves | Verdict
+
+| `01-verify-configuration-tab` (8) | The issuer form can be filled in, and the server accepts the save | weak
+| `02-verify-jwks-validation` (11) | "Test Connection" calls the server and shows some text | weak
+| `03-verify-token-verification-tab` (9) | A real Keycloak token is shown as valid with its content | adequate
+| `04-verify-metrics-tab` (3) | The authenticator shows a notice instead of metrics | adequate
+| `05-verify-help-tab` (4) | The help sections open with the mouse and contain some terms | adequate
+| `06-verify-gateway-tabs` (45) | The route editor in detail, a real token fetch | adequate for the editor, without value for the endpoint tester
+| `07-verify-context-help` (7) | Context help opens, closes and reacts to the keyboard | adequate
+| `accessibility-wcag-compliance` (9) | No contrast violation on the start page | weak
+| `self-critical-errors` (6) | The NiFi canvas loads | coverage only
+| `self-login` (4) | Login and logout of NiFi | adequate as a precondition
+| `self-processor-advanced` (1) | A helper throws for a missing element | coverage only, with a side effect
+| `self-processor-api-manager` (4) | The processor is deployed; the helper can create one | weak
+| `self-processor-lookup` (3) | The search order of the helper | strong
+| `global-setup` (1) | Login works and a processor is deployed | adequate as a precondition
+|===
+
+=== Jest tests
+
+[cols="3,4,4,3"]
+|===
+| File (tests) | Positive | Negative and edge cases | Verdict
+
+| `api.test.js` (62) | real request bodies, addresses, stop, update, start | HTTP errors, timeout, parallel first calls | strong for requests, NiFi's states are simplified
+| `app.test.js` (19) | tabs per component type | detection fails, no service | adequate
+| `auth-mode-chip-input.test.js` (35) | initial values, add, remove | unknown mode, last entry stays, duplicates | adequate
+| `context-help.test.js` (20) | button, panel, form field | other keys do not close, missing value | strong for behavior, no escaping
+| `endpoint-tester.test.js` (60) | request with token and body, token request | required fields, failed requests, countdown | adequate
+| `issuer-config.test.js` (45) | load, save, remove, connection test | failed save and removal, empty fields | weak
+| `method-chip-input.test.js` (26) | initial values, add, remove | unknown method, duplicates | adequate
+| `metrics.test.js` (29) | tiles, refresh, export button | gateway not reachable, 404 and recovery, older answer | weak
+| `nifi-common-init.test.js` (4) | object mapped, stub created | NiFi object missing | adequate
+| `rest-endpoint-config.test.js` (148) | table, form, schema, export text, built-in endpoints | wrong and duplicate names, attachment limits, breakout from an attribute | adequate for display and validation, weak for what is saved
+| `token-verifier.test.js` (13) | valid result, claims | invalid result, failed call, expiry 0 and in the past | adequate, no escaping
+| `utils.test.js` (60) | escaping, formats, translations, messages | other protocols, too long, blanks, HTML error page | adequate
+|===
+
+Generators are not used in the JavaScript tests, which is usual there.
+The integration tests use them for path values and attack texts.
+
+== Verified and correct
+
+* Both suites run for pushes to `main`, for pull requests and in the merge queue, and both are required checks.
+A pull request that changes only documentation passes without running them.
+* The profile `integration-tests` really switches the tests on, and Failsafe runs `verify`, so a failure breaks the build (`pom.xml:664-672`, `integration-testing/pom.xml:96-104`).
+* Nothing is repeated or skipped: `retries: 0`, `forbidOnly` and no `skip` in the specs.
+* The containers start with empty volumes, and the start script waits until a real Keycloak token is accepted (`integration-testing/src/main/docker/scripts/lib-start-processors.sh:130-163`).
+* A missing server fails loudly (`IntegrationTestSupport.java:183-187`).
+* `flow.json.gz` and `flow.json` have the same content.
+* The 401 tests for `/metrics`, `/health` and `/status` are genuine: the endpoints are open for local callers, but the requests of the tests do not count as local.
+* The schema tests have matching positive and negative cases (`RestApiGatewayIT.java:762-895`).
+They compare the status code and the title, not which rule was broken; `JsonSchemaValidatorTest` checks a part of that (`:120`, `:137-138`, `:187`).
+* The size limit is tested exactly one byte over the limit (`RestApiGatewayIT.java:647-660`).
+* The endpoint tester's proxy refuses a forged host and passes a valid request with an exact status (`CustomUIEndpointsIT.java:459-489`).
+* The keyboard tests of the context help check the state before and after each action.
+* Four real tests with markup exist and are good: `utils.test.js:27-32`, `rest-endpoint-config.test.js:912-959` (two tests) and `endpoint-tester.test.js:350-365`.
+* The Jest limits are enforced in every Maven build (`nifi-cuioss-ui/pom.xml:254-263`).
+
+== Second review
+
+A second reviewer, who did not know the first review, tried to disprove every finding, the tables and the list of correct points, repeated all changes to the code, and read the logs of seven browser runs and six integration test runs.
+The text above is the corrected version.
+
+[cols="3,1"]
+|===
+| Result | Findings
+
+| Confirmed as written | 3
+| Confirmed, text corrected | 19
+| Severity raised from MINOR to MAJOR (TQF-116) | 1
+| Severity lowered from MINOR to INFO (TQF-119, TQF-122) | 2
+| Refuted | 0
+|===
+
+The most important corrections:
+
+* TQF-116 was rated too low. In a trial, all management endpoints were open to everybody, and none of the 95 unit tests that were run for it noticed it.
+* TQF-119 said that the waiting times make the tests unstable. In a trial without any waiting, all but one test stayed green.
+* TQF-122 described a state that the flow has already solved. Only the sentence in the README is wrong.
+* TQF-114 and TQF-115: the hand-over to the flow and the counting are covered by unit tests. What is missing is the last step: the real NiFi flow, and most of the numbers that `/metrics` returns. Even the corrected text of TQF-115 said too much, as a later run showed: one of the six places where `/metrics` writes numbers is protected by a test.
+* TQF-123: that a slow build server skips the clean-up does not follow from the code, and TQF-124 listed two gaps that do not exist.
+* The tables promised too much in five places, for example that every protected route is called without a token, and that the schema tests compare exact messages.
+
+No browser test and no integration test was run.
+What is said about them follows from the source and from the logs of build runs on GitHub.

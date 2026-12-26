@@ -1,0 +1,1496 @@
+= Security Review
+:toc: left
+:toclevels: 2
+
+Scope: the whole repository from an attacker's point of view, at commit `35bcb05`: gateway, token validation, configuration UI, build, release and test environment.
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+This review was done after the other reports and builds on them.
+Four reviewers each took one area: requests from the network, tokens and configuration, the user interface, and the way from the source to a release.
+They first read the code without knowing the earlier results and looked for every kind of threat that the STRIDE method names.
+Then they compared their results with the reports.
+
+The report shows for every kind of failure whether access is refused, and compares the documented promises with the code.
+New findings have an ID with `SEC`.
+Security findings of the other reports are not repeated, but listed in <<_existing_findings,one table>>.
+
+Short names used below: *GRH* is `GatewayRequestHandler` and *RGP* is `RestApiGatewayProcessor`, both in `nifi-cuioss-rest-processors`.
+*GPS* is `GatewayProxyServlet` in `nifi-cuioss-ui`.
+Statements about libraries and NiFi refer to the versions this build uses.
+
+== Verdict
+
+The core is sound.
+No way was found to make the gateway or the JWT processor accept a forged or unsigned token, or one that expired more than a minute ago (<<_sec_111,SEC-111>>), to reach a route with `auth-mode=bearer` without a token, or to use the UI without a login if NiFi itself demands one.
+
+While a request is checked, most errors lead to a refusal; the main exceptions are local requests (xref:code-review-rest-gateway.adoc#_gw_106[GW-106]) and text after a valid JSON value (xref:code-review-rest-gateway.adoc#_gw_102[GW-102]).
+For the *configuration* this is not true: many mistakes there lead to less protection instead of an error, and most of them leave no trace in the log.
+So the gateway and the JWT processor fail closed for tokens, but not for settings; see <<_failures,the table of failures>>.
+
+Eight points deserve attention first:
+
+* *Roles of foreign issuers:* an administrator of any configured identity provider can grant every role the gateway knows (<<_sec_101,SEC-101>>).
+* *Overload:* clients with ordinary rights, or without any on an anonymous route, can stop the gateway with few requests (<<_sec_102,SEC-102>>, xref:code-review-rest-gateway.adoc#_gw_108[GW-108], xref:code-review-rest-gateway.adoc#_gw_109[GW-109], xref:code-review-rest-gateway.adoc#_gw_130[GW-130], xref:code-review-rest-gateway.adoc#_gw_134[GW-134]).
+* *`local-only`* is treated as proof of trust. But proxies on the same host, users of the NiFi UI, web pages and every flow in the same NiFi can produce "local" requests (xref:code-review-rest-gateway.adoc#_gw_105[GW-105], xref:code-review-ui.adoc#_ui_116[UI-116], <<_sec_104,SEC-104>>), and required roles are not checked for them (xref:code-review-rest-gateway.adoc#_gw_106[GW-106]).
+* *Silent mistakes:* errors in access rules, audience and schema are accepted without a message (xref:code-review-rest-gateway.adoc#_gw_104[GW-104], xref:code-review-jwt-core.adoc#_core_104[CORE-104], xref:code-review-rest-gateway.adoc#_gw_113[GW-113], <<_sec_110,SEC-110>>), and settings from several sources can cancel each other (<<_sec_103,SEC-103>>, <<_sec_117,SEC-117>>).
+* *The configuration UI* confirms changes of access rules that did not happen (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_128[UI-128]) and overwrites rules without a warning (xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_148[UI-148]). Through it, users with few rights can reach other services of the NiFi host (xref:code-review-ui.adoc#_ui_119[UI-119]) and block NiFi's web interface (<<_sec_115,SEC-115>>).
+* *Withdrawn keys:* if the identity provider cannot be reached, or if a single download stops half-way, a stolen key stays valid without limit (xref:code-review-jwt-core.adoc#_core_106[CORE-106], <<_sec_114,SEC-114>>).
+* *The log* is no reliable evidence. Clients can write forged lines into it (xref:code-review-jwt-core.adoc#_core_105[CORE-105], xref:code-review-rest-gateway.adoc#_gw_135[GW-135]) and push out older entries (<<_sec_113,SEC-113>>), it does not say who sent an accepted request (<<_sec_107,SEC-107>>), and NiFi never shows the warnings of this project (<<_sec_120,SEC-120>>).
+* *The release:* the keys for publishing lie next to the build tools (<<_sec_116,SEC-116>>), and no change needs a second person (<<_sec_124,SEC-124>>).
+
+== Threat model
+
+=== What has to be protected
+
+* The flows behind the gateway: only requests that are allowed may create FlowFiles, and accepted requests must arrive.
+* Tokens, client secrets and passwords, in the log, in provenance, in the browser and on the way to the identity provider.
+* The settings: which issuers are trusted, which routes exist, and who may use them.
+* The internal network of the NiFi server, which can send requests on behalf of others.
+* The availability of NiFi, because the gateway runs in the same process.
+* The log as evidence of who did what.
+* The releases: whoever can publish the NAR files decides what runs in every installation.
+
+=== Trust boundaries
+
+[cols="2,3,4"]
+|===
+| Boundary | What protects it | Weak points
+
+| Client → gateway
+| Token check, roles and scopes, size limits, cleaning of the input
+| Overload, roles of any issuer, mistakes in the settings, `local-only`
+
+| Proxy → gateway
+| `trusted-proxies`, list of allowed prefixes
+| All clients of a proxy on the same host count as local (xref:code-review-rest-gateway.adoc#_gw_105[GW-105]), different reading of paths (<<_sec_129,SEC-129>>, xref:code-review-rest-gateway.adoc#_gw_133[GW-133]), forged address in the log and in `http.remote.host` (xref:code-review-rest-gateway.adoc#_gw_115[GW-115])
+
+| Gateway → flow
+| Eight credential headers are removed, names from clients get a prefix
+| Values are "sanitized", but not safe for SQL, shell or HTML (<<_sec_109,SEC-109>>), the number of attributes is not limited (<<_sec_132,SEC-132>>)
+
+| Gateway ↔ map cache
+| Nothing, unless TLS is configured on both services
+| Everybody on the network can read and change the status (<<_sec_106,SEC-106>>), a store that does not answer stops all routes (<<_sec_131,SEC-131>>)
+
+| FlowFile → JWT processor
+| Token check, roles and scopes, size limit
+| Attributes `jwt.*` that the sender wrote stay (xref:code-review-jwt-core.adoc#_core_103[CORE-103]), a FlowFile without a token can pass (xref:code-review-jwt-core.adoc#_core_112[CORE-112]), the raw token stays (xref:code-review-jwt-core.adoc#_core_116[CORE-116])
+
+| Browser → servlets of the UI
+| NiFi login, protection against cross-site requests by NiFi, right to read the component
+| Three endpoints without a permission check (xref:code-review-ui.adoc#_ui_147[UI-147]), viewers reach `local-only` routes and other services of the NiFi host (xref:code-review-ui.adoc#_ui_116[UI-116], xref:code-review-ui.adoc#_ui_119[UI-119]) and see routes of other teams (<<_sec_123,SEC-123>>), blocked web threads (<<_sec_115,SEC-115>>)
+
+| UI → settings in NiFi
+| Right to change the component, revision number of NiFi
+| The UI defeats the revision number (xref:code-review-ui.adoc#_ui_127[UI-127]) and reports changes that have no effect (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107])
+
+| NiFi → identity provider
+| HTTPS required, private addresses blocked, redirects only within the same origin
+| Unavailable at the start (xref:code-review-jwt-core.adoc#_core_102[CORE-102]), old keys without an end (xref:code-review-jwt-core.adoc#_core_106[CORE-106]), a download that never ends (<<_sec_114,SEC-114>>), no private certificate authority (<<_sec_108,SEC-108>>)
+
+| Files and environment → configuration
+| Access rights of the operating system
+| Rules that disappear with the file (<<_sec_103,SEC-103>>) or get lost when sources are mixed (<<_sec_117,SEC-117>>), settings that are ignored (xref:code-review-jwt-core.adoc#_core_101[CORE-101])
+
+| Source code → release → installation
+| Pinned actions, required checks, integrity hashes, no keys for pull requests from outside
+| Keys for publishing in reach of all build tools (<<_sec_116,SEC-116>>), no second person (<<_sec_124,SEC-124>>), files that operators cannot check (<<_sec_125,SEC-125>>), a token library that can come from the wrong archive (xref:build-ci-container-review.adoc#_bld_106[BLD-106])
+|===
+
+[[_failures]]
+== What happens when something goes wrong
+
+*Closed* means that access is refused.
+*Open* means that a protection is missing afterwards, although somebody configured it or would expect it.
+
+Of the 50 situations, 20 end closed and 30 open.
+While a request is checked, 9 of 15 end closed; for mistakes in the settings it is only 7 of 23.
+
+[cols="4,4,1"]
+|===
+| Situation | What happens | Result
+
+3+h| Checking a request
+
+| Token is missing, expired, changed, or from an unknown issuer
+| 401. For local requests on `local-only` see below
+| closed
+
+| The token check fails with an unexpected error
+| 500, nothing reaches the flow
+| closed
+
+| Token without the required role
+| 403
+| closed
+
+| Local request without a token or with an invalid one, although a role is required
+| Accepted. The log says "Authentication successful" (xref:code-review-rest-gateway.adoc#_gw_106[GW-106])
+| open
+
+| The keys of the issuer cannot be loaded
+| Every token of this issuer is refused, also after a short outage at the start (xref:code-review-jwt-core.adoc#_core_102[CORE-102]). During the first download each one waits up to five seconds (<<_sec_119,SEC-119>>)
+| closed, but unavailable
+
+| The keys cannot be refreshed for a long time, or a single download stops half-way
+| The last known keys stay valid without limit (xref:code-review-jwt-core.adoc#_core_106[CORE-106], <<_sec_114,SEC-114>>)
+| open
+
+| The identity provider withdraws a key
+| Tokens signed with it are accepted for up to 65 minutes by default, known tokens until they expire (<<_sec_111,SEC-111>>), and keys from a file until the next start (xref:code-review-jwt-core.adoc#_core_106[CORE-106])
+| open for a limited time
+
+| Body too large, queue full, or status store refuses the connection
+| 413 or 503
+| closed
+
+| The status store does not answer
+| Tracked requests hold their threads for 30 seconds or longer, then no route answers any more (<<_sec_131,SEC-131>>)
+| closed, but unavailable
+
+| The connection behind one route is full
+| All routes answer with 503 (xref:code-review-rest-gateway.adoc#_gw_134[GW-134])
+| closed, but unavailable
+
+| The schema check ends with an error, for example because of deep nesting or a very long number
+| 500, nothing reaches the flow (xref:code-review-rest-gateway.adoc#_gw_111[GW-111], <<_sec_102,SEC-102>>)
+| closed
+
+| Valid JSON, followed by more text
+| The rest is not checked, but reaches the flow (xref:code-review-rest-gateway.adoc#_gw_102[GW-102])
+| open
+
+| A placeholder route is called with its own template
+| Accepted without the path parameter (<<_sec_130,SEC-130>>)
+| open
+
+| FlowFile without a token, `Require Valid Token` on
+| `authentication-failed`
+| closed
+
+| FlowFile without a token, `Require Valid Token` off, role required
+| `success` (xref:code-review-jwt-core.adoc#_core_112[CORE-112])
+| open
+
+3+h| Mistakes in the settings
+
+| Unknown `auth-mode` on a route
+| WARN, a token is required
+| closed
+
+| Unknown `auth-mode` on a management endpoint
+| The gateway does not start
+| closed
+
+| `none` together with `bearer`
+| Anonymous access. A WARN appears only if roles or scopes are set too (xref:code-review-ui.adoc#_ui_123[UI-123], xref:code-review-rest-gateway.adoc#_gw_106[GW-106])
+| open
+
+| Misspelled or empty access rule
+| Dropped without a message (xref:code-review-rest-gateway.adoc#_gw_104[GW-104])
+| open
+
+| List that contains only separators
+| Counts as "not set" (xref:code-review-jwt-core.adoc#_core_110[CORE-110], xref:code-review-rest-gateway.adoc#_gw_104[GW-104])
+| open
+
+| Two placeholder routes for the same path
+| The names decide which rules apply (xref:code-review-rest-gateway.adoc#_gw_103[GW-103])
+| open
+
+| `audience` is missing, misspelled, empty, or lost when sources are mixed
+| Tokens for any recipient are accepted (xref:code-review-jwt-core.adoc#_core_104[CORE-104], <<_sec_117,SEC-117>>)
+| open
+
+| Two issuers with the same identifier
+| Their names decide which one counts (xref:code-review-jwt-core.adoc#_core_111[CORE-111])
+| open
+
+| `enabled` is neither `true` nor `false`
+| The issuer or the route is active (xref:code-review-jwt-core.adoc#_core_109[CORE-109], xref:code-review-rest-gateway.adoc#_gw_104[GW-104])
+| open
+
+| Address of the keys starts with `http://`
+| The issuer is refused
+| closed
+
+| New `jwks-url` in NiFi, while the file still says `jwks-type: file`
+| The old key file stays in use (<<_sec_117,SEC-117>>)
+| open
+
+| Schema file is missing, does not begin with a complete JSON value, or breaks the rules of JSON Schema
+| The gateway does not start
+| closed
+
+| Misspelled keyword in a schema, a `format`, a `pattern` that Java cannot read, or rules behind one closing brace too many
+| Not checked, without a message (<<_sec_110,SEC-110>>, xref:code-review-rest-gateway.adoc#_gw_113[GW-113])
+| open
+
+| Two schemas with the same `$id`
+| Both routes use the one that was registered last (xref:code-review-rest-gateway.adoc#_gw_112[GW-112])
+| open
+
+| Size limit of a route that cannot be read, such as `10MB`
+| WARN, the general limit applies (xref:code-review-rest-gateway.adoc#_gw_120[GW-120])
+| open
+
+| Configuration file is broken or missing, routes and issuers defined only there
+| No route and no issuer
+| closed, but unavailable
+
+| Configuration file is broken or missing, routes and issuers defined in both places
+| Whatever came from the file is gone, the rest runs (<<_sec_103,SEC-103>>)
+| open
+
+| YAML file ends too early, because a copy was interrupted or the disk is full
+| If the cut comes after a complete line or directly after a colon, the rest is valid. An issuer that has lost its `audience` or a route that has lost its `required-roles` is active, and there is no message (<<_sec_103,SEC-103>>)
+| open
+
+| The root of the YAML file is a list, or a key is a number, `yes`, `no` or `on`
+| The service cannot be enabled. If the flow contains the gateway, NiFi itself does not start any more (xref:code-review-jwt-core.adoc#_core_108[CORE-108])
+| closed, but unavailable
+
+| `trusted-proxies` is empty
+| The client address in forwarded headers is ignored. Prefix, scheme, host and port do not depend on this setting
+| closed
+
+| `context-path.trust-all` is on, and clients can reach the gateway directly
+| Every client chooses the prefix and the address in `Location`. The reference warns about it
+| open
+
+| Proxy on the same host as NiFi
+| All its clients count as local (xref:code-review-rest-gateway.adoc#_gw_105[GW-105])
+| open
+
+| No SSL Context Service
+| Tokens travel in clear text, without a warning (xref:code-review-rest-gateway.adoc#_gw_119[GW-119])
+| open
+
+3+h| Using the configuration UI
+
+| No NiFi login
+| NiFi answers with 401. Only a request without the component header gets 400 from a filter that runs earlier
+| closed
+
+| The user may not read the component
+| Error page with status 500 (xref:code-review-ui.adoc#_ui_146[UI-146]). The key source test needs no permission: the tests of files and content never ask NiFi, and the test of an address goes on if the ID is invented (xref:code-review-ui.adoc#_ui_147[UI-147])
+| closed, except for the key source test
+
+| The address in the key source test answers with a long error page
+| The request hangs until NiFi ends it after 60 seconds (<<_sec_115,SEC-115>>)
+| closed, but unavailable
+
+| A token check ends with an unexpected error
+| Later checks can use the wrong keys (<<_sec_122,SEC-122>>)
+| open, display only
+
+| An open route from the configuration file is set to "Bearer"
+| It stays open, the UI shows "Bearer" (xref:code-review-ui.adoc#_ui_104[UI-104])
+| open
+
+| An open route is closed in the configuration file while the gateway runs
+| It stays open until the next start, but the UI shows "Bearer" at once (xref:code-review-ui.adoc#_ui_149[UI-149])
+| open
+
+| Two administrators change the same route
+| The older page wins, also for authentication mode and roles (xref:code-review-ui.adoc#_ui_127[UI-127])
+| open
+
+| An issuer or a route is renamed and then removed
+| It stays active, the UI says that it was removed (xref:code-review-ui.adoc#_ui_107[UI-107])
+| open
+
+| The clean-up after a rename fails
+| The old issuer stays trusted (xref:code-review-ui.adoc#_ui_125[UI-125])
+| open
+
+| The gateway does not start again after a save
+| All routes are down, but the UI reports success (xref:code-review-ui.adoc#_ui_102[UI-102], xref:code-review-ui.adoc#_ui_106[UI-106])
+| closed, but unavailable
+
+3+h| Installing an update
+
+| Only the main NAR file is replaced
+| NiFi uses the token library of the old API NAR and writes one INFO line (xref:build-ci-container-review.adoc#_bld_106[BLD-106])
+| open
+
+| Old and new version are installed side by side
+| Existing flows stay with the old version until somebody changes it in NiFi (xref:build-ci-container-review.adoc#_bld_106[BLD-106])
+| open
+|===
+
+== Promises and reality
+
+[cols="3,1,5"]
+|===
+| Promise | Kept? | Remark
+
+| "Input Sanitization" and "injection guards" (`gateway.adoc:13`)
+| partly
+| Good against path traversal. But paths are also rewritten in a way that proxies do not know (<<_sec_129,SEC-129>>), query values can bypass the check (xref:code-review-rest-gateway.adoc#_gw_129[GW-129]), and the words suggest more than is checked (<<_sec_109,SEC-109>>).
+
+| Unauthenticated clients "cannot force the gateway to buffer request payloads" (`gateway.adoc:16`)
+| yes
+| Holds for every route that requires a token.
+
+| "unauthenticated users cannot reach Custom UI servlets" (`gateway.adoc:117`)
+| yes
+| If NiFi demands a login.
+
+| "per-component NiFi authorization" for the UI (`gateway.adoc:118`)
+| partly
+| Three endpoints do not check it (xref:code-review-ui.adoc#_ui_147[UI-147]). The others ask only whether the user may read the component, not whether it is a gateway (<<_sec_123,SEC-123>>).
+
+| The token check of the UI uses "the same configuration as the processor" (`configuration.adoc:672`)
+| only for issuers
+| Required roles and scopes are not checked, although the answer contains a field `authorized` (xref:code-review-ui.adoc#_ui_122[UI-122]).
+
+| "SSRF-protected" test requests (`gateway.adoc:169`, `configuration.adoc:689`, `nifi-cuioss-ui/README.adoc:25`)
+| no
+| Any HTTP service on the NiFi host can be reached (xref:code-review-ui.adoc#_ui_119[UI-119]).
+
+| Private addresses are blocked for the key download (`configuration.adoc:49`)
+| yes, by default
+| With the exception switched on, nothing is checked for that host (xref:code-review-jwt-core.adoc#_core_122[CORE-122]).
+
+| Forwarded headers are "secure by default" (`configuration.adoc:323`, `:356`, `:425`)
+| yes
+| But a proxy on the same host makes all clients local (xref:code-review-rest-gateway.adoc#_gw_105[GW-105]).
+
+| Eight credential headers "never reach a FlowFile attribute" (`gateway.adoc:283`)
+| yes
+| But other usual names are not on the list and pass (xref:code-review-rest-gateway.adoc#_gw_127[GW-127]).
+
+| Address used for "rate-limit logging" (`gateway.adoc:13`)
+| no
+| There is no rate limit (xref:documentation-review.adoc#_doc_114[DOC-114]).
+
+| "Validate signature, expiry, issuer, and audience" (`jwt-processor.adoc:13`)
+| only if set
+| Without `audience`, tokens for any recipient are accepted (xref:code-review-jwt-core.adoc#_core_104[CORE-104]).
+
+| "Every key below is actually read" (`cui-nifi-extensions-example.yml:4`)
+| no
+| The six global keys have no effect (xref:code-review-jwt-core.adoc#_core_101[CORE-101]).
+
+| "automatic JWKS key rotation" (`README.adoc:23`)
+| partly
+| A new key is known after up to one hour (xref:code-review-jwt-core.adoc#_core_106[CORE-106]), and never after a download that hangs (<<_sec_114,SEC-114>>).
+
+| "Seconds before a JWKS endpoint request times out" (`configuration.adoc:29`)
+| no
+| Above 3 seconds the value has no effect (xref:code-review-jwt-core.adoc#_core_113[CORE-113]), and for the body of the answer there is no limit (<<_sec_114,SEC-114>>).
+
+| "NiFi UI settings take precedence over static configuration" (`configuration.adoc:542`)
+| for single values
+| `jwks-type` in the file beats `jwks-url` in NiFi (<<_sec_117,SEC-117>>).
+
+| The API NAR holds "interfaces", the main NAR "all dependencies" (`README.adoc:57-58`)
+| no
+| The token library that runs comes from the API NAR (xref:build-ci-container-review.adoc#_bld_106[BLD-106]).
+
+| Automatic merging of major updates is "safe" (`dependabot-auto-merge.yml:14`)
+| no
+| Green tests do not show that an update is harmless (<<_sec_124,SEC-124>>).
+|===
+
+== Major findings
+
+[[_sec_101]]
+=== SEC-101 — Roles and scopes count, no matter which issuer granted them
+
+* Severity: MAJOR | Category: authorization | Evidence: executed
+* Location: `nifi-cuioss-common/.../jwt/util/AuthorizationValidator.java:73-110`; `doc/reference/configuration.adoc:645-662`
+
+The gateway and the JWT processor compare the roles in the token with the required roles.
+They do not look at the issuer of the token, and there is no setting for it.
+
+Test: the service knew two issuers with different audiences, and a route required the role `ADMIN`.
+A token from the second issuer with the role `ADMIN` was accepted, and the request reached the flow.
+
+*Consequence:* the ability to accept several issuers is the main feature of this project.
+As soon as they are not equally trusted, for example a partner's realm next to the company's own, the administrators of the least trusted one can give themselves every role.
+The same is true for the test realm that the reference shows next to the production realm, as soon as somebody switches it on; in the example it is off (`:661`).
+Its different `audience` looks like a separation, but both audiences lead to the same routes.
+
+Such an administrator can also write any name into the claim `sub`.
+A subject is unique only together with its issuer, so a flow that looks at `jwt.subject` has to look at `jwt.issuer` as well.
+
+*Recommendation:* let each issuer have a list of roles it may grant, or a prefix that is put before its roles.
+Add `required-issuer` to routes and to the JWT processor.
+Until then, say in the reference that every issuer is trusted for every role.
+
+[[_sec_102]]
+=== SEC-102 — An ordinary `pattern` in a schema lets one request block a thread for a long time
+
+* Severity: MAJOR | Category: denial of service | Evidence: executed (times up to 80,000 characters), likely (1 MB)
+* Location: `nifi-cuioss-rest-processors/.../rest/validation/JsonSchemaValidator.java:109`; json-schema 1.9.1 `Evaluators.java:305-315`, `Applicators.java:279-292`
+
+The library checks `pattern` and `patternProperties` with the regular expressions of Java, without a time limit.
+A pattern in JSON Schema may match anywhere in the text, so many authors leave out the `^` at the start.
+If such a pattern contains a repetition with `+` or `*`, the time can grow with the square of the length:
+
+[cols="3,1,1,1,1"]
+|===
+| Pattern | 10,000 characters | 20,000 | 40,000 | 80,000
+
+| simple check for an email address, without `^`
+| 0.4 s | 1.6 s | 6.1 s | more than 20 s
+
+| `\s+$` (no spaces at the end)
+| 0.3 s | 1.2 s | 4.5 s | 18.3 s
+|===
+
+At this rate a text of 1 MB, the default limit for a body, needs about an hour.
+With `^` at the start, a text of 1,000,000 characters took 21 milliseconds.
+A `maxLength` in the same schema does not help, because the pattern is checked anyway.
+
+A second effect needs a pattern with a repeated group, such as `+^(a|b)*$+`.
+Here a *valid* text of 5,000 characters ends in a stack overflow.
+GRH catches only exceptions, not errors (`:229`), so the client gets an HTML page of Jetty with the name of the Java error.
+The gateway writes no message and counts no error.
+Only Jetty leaves a WARN with the address of the request and a long stack trace in the log; neither names the pattern.
+
+*Consequence:* a schema is meant to protect the flow, but it opens a way to stop the gateway.
+200 such requests occupy all threads.
+On a route with `bearer` a valid token is needed, on a route with `none` nothing.
+
+*Recommendation:* use an expression library that runs in linear time.
+The schema library allows it, because its rules can be replaced by own ones (`ValidatorFactory.withEvaluatorFactory`, by source).
+A time limit around the check is not enough, because Java cannot stop a thread that computes.
+Catch the stack overflow, answer with 500, and write an ERROR that names the route, so that the operator finds the pattern.
+Document that patterns should start with `^`, that two repetitions which can match the same characters are slow even then (for example `^.*\s+$`), and that a small `max-request-size` limits the damage.
+Similar problems with large numbers and with `uniqueItems` are described in xref:code-review-rest-gateway.adoc#_gw_108[GW-108].
+
+[[_sec_114]]
+=== SEC-114 — One key download that stops half-way ends all further downloads, without a message
+
+* Severity: MAJOR | Category: fails open, availability | Evidence: executed (Java 25), source (Java 21)
+* Location: `nifi-cuioss-common/.../jwt/config/IssuerConfigurationParser.java:234-245`, `:565-586`; cui-http 3.2 `HttpHandler.java:484`; token-sheriff 0.9.10 `HttpJwksLoader.java:517-523`, `:1536-1546`
+
+The time limit of a key download ends as soon as the response headers have arrived.
+This is how the HTTP client of Java works up to version 25, and the official NiFi image uses Java 21.
+For the body the library waits without any limit.
+If the connection breaks silently at this moment, the download never ends.
+
+Only one download per issuer runs at a time, and the refresh has a single thread.
+So no further download follows until the service is disabled and enabled again.
+
+Test with a key server on the same machine and a refresh interval of one second:
+
+[cols="2,3"]
+|===
+| Situation | What happened
+
+| One refresh stops after 10 bytes of the body
+| 1.6 seconds later the server was healthy again and offered only a new key.
+In the next 6 seconds the library sent no request.
+A token with the new key was refused, a token with the withdrawn key was still accepted.
+The log did not mention the download.
+
+| The first download stops after 10 bytes
+| The server was healthy again after 5 seconds.
+7 seconds later there was still only this one request.
+Every token of the issuer was refused, each after a wait of 5 seconds.
+For each one the log said "Timeout waiting for JWKS to load" and "No configuration found for issuer"; nothing said that a download hangs.
+
+| Comparison: a refresh is answered with 500, or the first download gets no headers at all
+| The library tries again. After the refresh it knows the new key, and after the first download tokens are accepted.
+|===
+
+The library keeps a removed key for another 5 minutes, so the withdrawn key was accepted in the comparison too.
+After the interrupted download no refresh follows, so these 5 minutes never begin.
+
+*Consequence:*
+
+* A key that the provider has withdrawn, for example because it was stolen, stays valid until NiFi or the service is restarted.
+* After the next regular key change, all new tokens are refused, although the provider is healthy.
+* Somebody who can drop packets between NiFi and the provider needs only one moment for this. Blocking every refresh instead would leave a WARN in the log each time.
+
+By accident this is rare: the connection has to break without a signal, between the headers and the end of the body.
+The rating follows from the effect: the state never heals by itself, and an interrupted refresh is not reported anywhere.
+
+*Recommendation:* limit the time for the complete answer in cui-http, and cancel the request when it is over.
+Take the value from the timeout setting of the service (xref:code-review-jwt-core.adoc#_core_113[CORE-113]).
+A test with a server that sends the headers and 10 bytes protects against a relapse.
+
+Until then, this project can protect at least the refresh.
+The library accepts an executor for it (`scheduledExecutorService`), and one that interrupts each task after a few seconds solved the problem in a test.
+The first download does not use this executor (`HttpJwksLoader:442`).
+
+The options that xref:code-review-jwt-core.adoc#_core_102[CORE-102] and xref:code-review-jwt-core.adoc#_core_106[CORE-106] recommend do not help here (executed with all three switched on):
+`initialLoadRetry` starts only after the first download has ended (`HttpJwksLoader:539`), `unknownKidRefreshWindow` starts no download while another one is running (`:893-896`), and `maxStaleness` is checked only at the end of a refresh (`:1648`).
+
+[[_sec_115]]
+=== SEC-115 — The key source test can block the web interface of NiFi, and any NiFi login is enough
+
+* Severity: MAJOR | Category: denial of service | Evidence: executed (single requests, HTTP/1.1, Java 25), source (Java 21, HTTP/2, limits of NiFi)
+* Location: `nifi-cuioss-ui/.../servlets/JwksValidationServlet.java:476-502`; `nifi-cuioss-ui/.../service/JwtValidationService.java:132-178`
+
+The key source test downloads the address that a user enters.
+If the answer has another status than 200, the code returns without reading or closing the body, and then closes the HTTP client.
+Closing the client waits until every answer has been read, and here nobody reads it.
+
+[cols="3,2"]
+|===
+| Answer of the server | The servlet returned
+
+| 404 with 1 KB
+| after 33 ms
+
+| 404 with 16, 64 or 256 KB, or 302 with 64 KB
+| not until the thread was interrupted
+
+| 404 that announces a body and never sends it
+| not until the thread was interrupted
+
+| 200, but only one byte per second
+| not within 14 seconds, although a limit of 10 seconds is set
+|===
+
+By default NiFi interrupts such a request after 60 seconds and answers with 503.
+
+*Consequence:* no hostile server is needed, the error page of an ordinary web site is long enough.
+An administrator who mistypes the address waits 30 seconds, and then the UI only says that the request timed out, instead of "status 404".
+In NiFi the thread stays occupied for the full minute.
+Whoever wants to do harm needs only a login, because the endpoint checks no permission (xref:code-review-ui.adoc#_ui_147[UI-147]), and a NiFi server that can reach the internet.
+NiFi serves its pages, its REST API and all extensions with 200 threads by default.
+About four requests per second occupy all of them, and then nobody can operate NiFi.
+Flows and the gateway keep running.
+
+The token check of the UI has a related weakness.
+One lock for all users is held while keys are loaded and the token is checked.
+If an identity provider does not answer, each check holds the lock for five seconds.
+While three such checks were running, the check of another user against a healthy service took 14.9 seconds.
+Threads that wait for this lock cannot be interrupted, so the limit of NiFi does not help (executed).
+
+*Recommendation:* close the body in every case, set one deadline for the whole download, and check the permission first.
+Load the keys outside the lock, and keep one validator per component.
+
+[[_sec_116]]
+=== SEC-116 — On every push to `main`, the keys for publishing lie in the same step as more than 700 npm packages
+
+* Severity: MAJOR | Category: supply chain | Evidence: executed (logs of three CI runs) for the snapshot job, source for the release job, likely for the test jobs
+* Location: `.github/project.yml:12-14`; `.github/workflows/maven.yml:32-37`; `pom.xml:742-764`; `nifi-cuioss-ui/pom.xml:229-285`; `e-2-e-playwright/pom.xml:46-78`; shared workflows v0.51.0: `reusable-maven-build.yml:692-702`, `:1301-1306`, `:1455-1475`, `reusable-maven-release.yml:152-164`, `:278-297`, `reusable-maven-integration-tests.yml:220-228`
+
+After each push to `main`, a job builds the project and publishes a snapshot.
+Building, checking the style and publishing are one single step.
+The password for Maven Central and the signing key are therefore available to everything that runs in it: all Maven plugins, `npm install`, ESLint and Stylelint with all their packages.
+npm reports 627 packages for the user interface and 89 for the browser tests.
+The release job works the same way.
+In addition, it creates the token of the release application at its start and stores it in the Git configuration, and this application may bypass the rules of `main`.
+
+24 December 2026 shows what that means:
+
+[cols="1,5"]
+|===
+| Time (UTC) | Event
+
+| 12:05 | Dependabot proposes new versions of two ESLint plug-ins (#743, #744).
+| 14:42 | The release application merges both. Nobody has approved them (<<_sec_124,SEC-124>>).
+| 14:47 | The snapshot job runs ESLint with the new versions, in the step that holds the keys.
+| 14:48 | The snapshot is published.
+|===
+
+There is a second way to the keys.
+The normal build job on `main` has no keys, but it runs all npm packages and then stores the directory `~/.m2` in a cache, with all Maven plug-ins.
+The snapshot job restores this cache and starts Maven from it, with the keys (seen in the logs of 25 December).
+A harmful npm package could change a plug-in there, and the changed plug-in would run next to the keys.
+This last step was not tried.
+
+The two test jobs on `main` have a smaller form of the problem.
+They create a token of the release application before the tests start, although only the publication of the reports needs it afterwards.
+
+*Consequence:* a harmful version of one of these packages could copy the keys.
+They are the same for all projects of the organization.
+With them, somebody could publish NAR files, or the library that checks tokens, with a valid signature, and operators would install them as a normal update.
+
+Good measures make this less likely: pull requests from outside get no keys, actions are pinned, npm packages have hashes, and Dependabot waits one to seven days before it proposes an ordinary update.
+But nothing limits the damage: connections of the build are logged, not blocked.
+
+*Recommendation, in this repository:*
+
+* Run no npm in the publishing jobs. The WAR does not need it, because the npm steps only install tools, run tests and check the style. A Maven profile that sets `skip.npm`, `skip.installnodenpm` and `skip.lint`, and becomes active when the environment variable `MAVEN_PASSWORD` exists, covers both jobs.
+First move `skip.lint` from `e-2-e-playwright/pom.xml:25` to the root POM. A property of the module wins over the profile, the lint step would then start without Node.js, and nothing would be published.
+Start a release only from a commit whose normal build is green, because the release job then no longer runs the JavaScript tests.
+* Sign releases only: take the GPG plug-in out of the profile `release-snapshot` (`pom.xml:754-757`) and the two GPG secrets out of `maven.yml:36-37`. Maven Central does not check signatures of snapshots.
+* Set `deploy-reports: false` in the two test workflows and remove the secrets of the release application there. The reports stay available as files of the run for seven days. This also solves xref:build-ci-container-review.adoc#_bld_130[BLD-130].
+
+*Recommendation, in the shared workflows of the organization:*
+
+* Do not restore `~/.m2` in the snapshot job. Without this step, the profile above closes only one of the two ways.
+* Better still, build the files in a job without secrets, without npm and without a cache that other jobs have written. Sign and upload them in a second job that runs no build tools.
+* Keep the publishing secrets in GitHub environments that only `main` may use: one for releases, which asks a second person, and one for snapshots. A single one would ask for every push to `main`.
+* Create the token of the release application in a job of its own, after the tests.
+* Block unknown connections in the publishing jobs instead of logging them.
+
+== Minor findings
+
+The findings are sorted by area: tokens and settings, gateway, log, user interface, release and examples.
+
+[[_sec_103]]
+=== SEC-103 — Protection that is configured in the file disappears together with the file
+
+* Severity: MINOR | Category: fails open | Evidence: executed
+* Location: RGP `:252-277`; `nifi-cuioss-common/.../jwt/config/ConfigurationManager.java:133-147`
+
+Routes and issuers can be defined in NiFi and in `conf/cui-nifi-extensions.yml`, and the values of both are merged per route and per issuer.
+If the file cannot be read at the start, the service continues with the rest.
+
+[cols="3,1,2"]
+|===
+| Setting that is only in the file | File is fine | File has a syntax error or is missing
+
+| `required-roles` of a route that is defined in NiFi
+| 403 without the role | 202, the request reaches the flow
+
+| `audience` of an issuer that is defined in NiFi
+| checked | not checked
+|===
+
+The log helps little:
+
+* A broken file leaves an ERROR and a WARN, but neither says that access rules are missing.
+* A missing file leaves only an INFO message. The same happens if a directory stands in its place, as Docker creates it for a mount without a source.
+* A YAML file that was cut after a complete line or directly after a colon, or a properties file that starts with a byte order mark, leaves no message about the damage at all.
+
+*Consequence:* a typing error in the file, or a volume that is not mounted after a restart, removes the access rule and keeps the route.
+Most cases need settings in both places, which is why this is rated MINOR.
+Whoever defines routes and issuers completely in one place is safe, except when lines of the file are lost, for example because it was cut.
+Then an issuer can lose its `audience` line, or a route its `required-roles` line, and both stay active, because a route needs nothing but `path`.
+
+*Recommendation:* do not start if a file is present and cannot be read, or if a directory stands in its place.
+Make `audience` mandatory with an explicit opt-out (xref:code-review-jwt-core.adoc#_core_104[CORE-104]); for issuers this closes all these cases, also those that nobody can notice when reading the file.
+For routes it does not help. There, a last line that the reader demands, for example `complete: true`, would show that nothing is missing.
+Log a WARN for each route and issuer whose values come from both places.
+
+[[_sec_117]]
+=== SEC-117 — File, environment and UI are mixed value by value, and the result can protect less than the operator wrote
+
+* Severity: MINOR | Category: hidden trap (fails open) | Evidence: executed
+* Location: `nifi-cuioss-common/.../jwt/config/IssuerConfigurationParser.java:136-144`, `:217-226`, `:344-372`; `ConfigurationManager.java:268-269`, `:315-321`, `:347-356`; `doc/reference/configuration.adoc:542`, `:565`
+
+The settings of an issuer can come from the file, from environment variables and from NiFi.
+A higher source replaces single values of a lower one.
+In these cases the result is weaker than what the operator wrote, although every source is complete and readable:
+
+[cols="3,3,2"]
+|===
+| Written | What counts | Message
+
+| File: `audience` and `client-id`. Environment: the variables for both exist, but are empty, as with a variable of Docker Compose that nobody filled. The same with a single space in NiFi.
+| The empty value replaces the one from the file. Both checks are off.
+| none
+
+| Issuer `Prod` or `key_cloak` in the file. Environment: `JWT_ISSUER_PROD_AUDIENCE` or `JWT_ISSUER_KEY_CLOAK_AUDIENCE`.
+| The value goes to another issuer, `prod` or `key`. The audience is not checked.
+| WARN that issuer `prod` or `key` has no identifier
+
+| YAML in the form `jwt.validation.issuer.a` with `audience: [my-api]`
+| A list outside of `issuers` counts as a global setting, which nobody reads. The audience is not checked. With plain text instead of a list, the same form works.
+| none
+
+| File: `jwks-type: file` and `jwks-file`. NiFi: `jwks-url`, to replace the old key file.
+| `jwks-type` from the file decides. The old key file stays in use, and its keys stay valid.
+| none
+|===
+
+In the first three cases a token for a foreign audience was accepted in the test.
+In the last one, a token signed with a key from the old file was accepted.
+xref:documentation-review.adoc#_doc_121[DOC-121] describes a related case: with names that are numbers, a setting in NiFi can reach another issuer of the file.
+
+*Consequence:* the reference says "NiFi UI settings take precedence over static configuration, allowing runtime overrides".
+Whoever relies on this, or on a variable, can end up without the audience check or with a key that should be gone.
+
+*Recommendation:*
+
+* Make `audience` mandatory, with an explicit opt-out (xref:code-review-jwt-core.adoc#_core_104[CORE-104]). This closes the first three cases. A WARN alone does not.
+* Treat an empty value as "not set", so that it does not replace anything.
+* If a source sets `jwks-url` or `jwks-file`, ignore `jwks-type` and the other key source of the lower sources.
+* When the service is enabled, write one line per issuer with identifier, audience, key source and the origin of each value.
+
+[[_sec_118]]
+=== SEC-118 — An ID token is accepted as an access token, also when `audience` and `client-id` are set
+
+* Severity: MINOR | Category: authentication | Evidence: executed
+* Location: `nifi-cuioss-common/.../jwt/config/IssuerConfigurationParser.java:203-227`; token-sheriff 0.9.10 `TokenHeaderValidator.java:235-239`; `nifi-cuioss-processors/src/main/resources/cui-nifi-extensions-example.yml:46`, `:63`
+
+An ID token tells an application who has logged in.
+It is not meant to open an interface, and RFC 8725 (sections 3.11 and 3.12) asks receivers to tell the kinds of tokens apart.
+The library has an option for this, `expectedTokenType`.
+The project does not set it and offers no setting for it.
+
+The audience separates the two kinds only if it names the interface.
+If it is the client ID, an ID token carries exactly this value.
+The example file uses client IDs for Google and for Keycloak.
+
+Test with `audience` and `client-id` set to the client ID: an ID token was routed to `success`, and so was a logout token that carried the claim `azp`.
+
+*Consequence:* ID tokens are handled with less care than access tokens.
+They are stored in browsers and appear in addresses when a user logs out.
+Whoever gets hold of one can use it here until it expires.
+A required scope usually stops it, because ID tokens have none.
+A required role does not if the provider adds roles to ID tokens.
+
+*Recommendation:* add a setting per issuer for the token type and pass it to the library.
+It has to be optional: Google issues only ID tokens in this format, and Keycloak marks its access tokens with `JWT` by default.
+In the reference, the guides and the example, say that `audience` must name the interface and never a client ID.
+
+[[_sec_119]]
+=== SEC-119 — While the keys of one issuer are loading, every token that names it blocks a thread for five seconds
+
+* Severity: MINOR | Category: denial of service | Evidence: executed (JWT processor), source (gateway)
+* Location: token-sheriff 0.9.10 `IssuerConfigCache.java:60`, `:221-246`; `nifi-cuioss-processors/.../MultiIssuerJWTTokenAuthenticator.java:175`; GRH `:449`, `:472`
+
+A token for an issuer whose first key download is still running waits up to five seconds in the library.
+This happens before the signature is checked, and the five seconds cannot be changed.
+
+Test: two unsigned tokens that only contained the name of such an issuer held the single task of the processor for 10.0 seconds.
+Tokens of a healthy issuer in the same queue had to wait.
+In the gateway the check runs in the thread of the request, so there every such request occupies one thread.
+With 200 threads (xref:code-review-rest-gateway.adoc#_gw_130[GW-130]), 40 of these requests per second are enough to occupy all of them (calculated).
+
+Normally the first download takes less than a second.
+If the provider does not answer when the service starts, the state lasts about 30 seconds (xref:code-review-jwt-core.adoc#_core_102[CORE-102]); with <<_sec_114,SEC-114>> it never ends.
+
+*Consequence:* one provider that is not reachable slows down the tokens of all others, and a client without a valid token can make it worse.
+
+*Recommendation:* let `onEnabled` wait for the end of the first downloads, for a limited time.
+`TokenValidator.getIssuerStatuses()` shows the state.
+NiFi shows the service as "Enabling" meanwhile and does not start the processors that use it.
+In the library, make the waiting time a setting.
+
+[[_sec_121]]
+=== SEC-121 — After a failed start of the service, the key downloads of that attempt go on
+
+* Severity: MINOR | Category: resource leak | Evidence: executed (failed start, further downloads), source (how often NiFi tries)
+* Location: token-sheriff 0.9.10 `TokenValidator.java:293`, `:303-307`; `nifi-cuioss-common/.../jwt/config/StandardJwtIssuerConfigService.java:207-210`, `:221-236`; NiFi 2.13.0 `StandardControllerServiceNode.java:747-762`, `:1070-1081`
+
+The library starts the key downloads before it looks at the names of the algorithms.
+With a wrong name in `Allowed Algorithms`, such as `RS265`, it then stops with an exception and does not close what it has started.
+The controller service cannot do it either, because it only knows a validator that was built completely.
+
+Test: three failed starts left three refresh threads and three HTTP clients behind.
+They went on asking for the keys, also after the service had been disabled.
+
+NiFi tries again after 30, 60, 90 seconds and so on, later about every ten minutes.
+Every attempt leaves at least one thread and one HTTP client per issuer, which ask for the keys once per hour until NiFi is restarted.
+That makes about 140 per issuer and day.
+
+*Consequence:* a typing error in an automated installation slowly uses up threads of NiFi and sends more and more requests to the identity provider.
+
+*Recommendation:* check the names in the property, as xref:code-review-jwt-core.adoc#_core_110[CORE-110] recommends.
+The service is then invalid, and NiFi does not try to start it.
+In the library, close the downloads if the start fails.
+
+[[_sec_108]]
+=== SEC-108 — Keys cannot be loaded from a server with a certificate of a private authority
+
+* Severity: MINOR | Category: missing setting | Evidence: source
+* Location: `nifi-cuioss-common/.../jwt/config/IssuerConfigurationParser.java:234-245`; `doc/reference/configuration.adoc:600-621`
+
+The download of the keys trusts only the authorities that the Java installation knows.
+The library has an option for an own trust store (`HttpJwksLoaderConfig.java:816`), and NiFi's processors use an SSL Context Service for this.
+This project offers neither, and no document mentions the point.
+
+*Consequence:* identity providers inside a company often use a private authority.
+The Kubernetes example in the reference shows such a host.
+Operators then look for a way around it.
+Switching to `http://` does not work either (xref:code-review-jwt-core.adoc#_core_107[CORE-107]), so what remains is a key file, which is read only when the service is enabled, or a change of the trust store of the whole Java process, which affects every connection NiFi makes.
+
+*Recommendation:* add an optional SSL Context Service to the controller service.
+
+[[_sec_129]]
+=== SEC-129 — The gateway accepts spellings of a path that a proxy in front does not recognize
+
+* Severity: MINOR | Category: security, two readings of one request | Evidence: executed (gateway), likely (effect behind a proxy)
+* Location: GRH `:242-270`, `:283`, `:339-346`; cui-http 3.2 `DecodingStage.java:302`, `:487-491`
+
+Before the gateway looks for a route, it rewrites the path.
+It removes `.` and a `..` at the end (elsewhere `..` is refused with 400), and it replaces letters that only look alike by the plain ones, for example a wide `m` (U+FF4D) by the normal one.
+In the test, `/metrics` written with a wide `m`, and `/metrics/x/..`, were answered with the content of `/metrics`.
+Routes of the operator behave in the same way.
+
+A proxy compares the path with its own rules.
+Most proxies decode ordinary letters, but do not replace wide ones.
+This link was not tried; it has to be checked for the proxy in use.
+
+*Consequence:* a rule in the proxy such as "block ``/metrics``" or "ask for a password at ``/api/internal``" does not hold.
+With the default settings a remote client still needs a token for `/metrics`.
+It matters where the proxy is the only protection: for a route with `auth-mode=none`, and for `local-only` behind a proxy on the same host (xref:code-review-rest-gateway.adoc#_gw_105[GW-105]).
+The log does not show the trick, because it contains the rewritten path.
+
+Two related effects (source):
+
+* If prefixes are honored, the list of allowed prefixes checks the *value* of the prefix, not the sender. A client that sends the header itself can put an allowed prefix in front of any path.
+* The rewriting also changes path parameters without a message: `10²` arrives as `102`.
+
+*Recommendation:* compare the result of the check with the path that was decoded once, and answer with 400 if they differ.
+Normal clients send neither dot segments nor such letters.
+In the chapter on reverse proxies, say that a proxy should forward only a list of known paths, because blocking single paths is not enough.
+
+This is the opposite of xref:code-review-rest-gateway.adoc#_gw_133[GW-133]: there the server *behind* the flow reads the path differently.
+
+[[_sec_130]]
+=== SEC-130 — A placeholder route also answers to its own template, and then without the path parameter
+
+* Severity: MINOR | Category: security, correctness | Evidence: executed
+* Location: GRH `:208-220`, `:343-346`; `doc/architecture/gateway.adoc:31`, `:47`
+
+Placeholder routes are stored twice: in the list of templates, and with the template as path in the map for exact paths.
+The map is asked first, and a match there has no path parameters.
+
+[cols="2,3,3"]
+|===
+| Route | Request | Result
+
+| `/api/orders/{orderId}`
+| the template itself, with encoded braces
+| 200, FlowFile without `rest.api.pathparam.orderId`
+
+| `/api/users/{id:[0-9]+}`
+| `/api/users/abc`
+| 404, as expected
+
+| `/api/users/{id:[0-9]+}`
+| the template itself, encoded
+| 200, FlowFile without `rest.api.pathparam.id`
+|===
+
+An expression with a backslash, such as `\d`, is safe only by chance, because Jetty refuses an encoded backslash.
+
+*Consequence:* every client that may call the route can send a request that the route promises to keep out.
+Token and roles are still checked.
+In NiFi a missing attribute counts as empty text, so the address `http://backend/users/${rest.api.pathparam.id}` becomes `http://backend/users/`.
+That is often the address of the whole list, also for `DELETE`.
+The names of placeholders are easy to guess and stand in API descriptions.
+
+*Recommendation:* do not look up templates in the map for exact paths; use the map for them only to find duplicates.
+Add a test that calls a placeholder route with its own template.
+
+[[_sec_131]]
+=== SEC-131 — A status store that does not answer stops all routes
+
+* Severity: MINOR | Category: availability | Evidence: executed (blocked routes, with a store that answers after 8 seconds), source (the others)
+* Location: `nifi-cuioss-rest-processors/.../rest/handler/ApiRouteHandler.java:161-167`, `:231-255`; `StatusEndpointHandler.java:109-117`; `AttachmentsEndpointHandler.java:187-194`, `:250-259`; RGP `:685-719`; NiFi 2.13.0 `MapCacheClientService.java:75-82`, `CacheClientChannelPoolFactory.java:39-85`
+
+Calls to the status store run in the thread that handles the request, and the gateway sets no time limit.
+NiFi's client waits up to 30 seconds by default, separately for the connection, the greeting and the answer.
+
+If the store refuses the connection, the client gets 503 at once, as documented.
+If the host of the store is down or the store hangs, every tracked request, every `/status` call and every upload holds one of the 200 threads for 30 seconds or longer.
+
+Test with a store that needs 8 seconds for each answer: while 210 `/status` calls were waiting, a request to a route without tracking was answered only after 7.6 seconds.
+
+*Consequence:* seven such requests per second are enough to occupy all threads.
+Then routes without tracking, `/health` and `/metrics` do not answer either.
+A client cannot cause this, it needs a fault of the store.
+
+Two more effects:
+
+* Stopping takes long, because the entries of the waiting requests are removed one by one. With the default queue of 50 entries this can take 25 minutes, and until then NiFi cannot start the processor again.
+* NiFi's client opens at most two connections per processor core. All other threads wait for a free one, and after 30 seconds they get a `TimeoutException` of Java. It is neither an `IOException` nor a `RuntimeException`, so no `catch` of the gateway deals with it, and the client gets an HTML page with 500 instead of 503. Nothing is logged, because Jetty mentions this exception only at the level DEBUG.
+
+*Recommendation:* let only a limited number of threads wait for the store, and answer 503 at once when none is free.
+After a timeout, do not ask the store again for a few seconds.
+In `request-tracking-api.adoc`, recommend a "Communications Timeout" of one or two seconds.
+
+[[_sec_132]]
+=== SEC-132 — One client can use up connections, memory and status entries that all clients share
+
+* Severity: MINOR | Category: denial of service | Evidence: executed (number of attributes), source (connections, status entries), likely (memory)
+* Location: `nifi-cuioss-rest-processors/.../rest/server/JettyServerManager.java:91-94`, `:135-160`; GRH `:522-545`; NiFi 2.13.0 `AbstractCacheServer.java:60-73`, `SimpleMapCache.java`
+
+* *Connections, before the login.* The gateway accepts any number. An open connection needs no thread, but a file handle and memory. The idle timeout of 30 seconds starts again with every byte, so a slow client can keep a connection for hours. File handles and memory belong to the whole NiFi process: when they run out, all flows fail, not only the gateway as in xref:code-review-rest-gateway.adoc#_gw_130[GW-130].
+* *Attributes.* Nobody counts query parameters and headers. One request of 6 KB gave 1,499 attributes. NiFi keeps attributes in memory, and the limit of a connection counts only FlowFiles and content. By estimate such a FlowFile needs about 200 KB, so 5,000 requests with together 30 MB can fill a heap of 1 GB if the flow is slower than the client.
+* *Status entries.* The cache server keeps 10,000 entries by default. With its default rule ("Least Frequently Used"), 10,000 tracked requests of one client push out every entry that nobody has read since its last change. With "Least Recently Used", which the reference recommends, they push out every entry that nobody asks for in the meantime. The owners then get 404 for `/status` and for uploads. The reference explains how to size the cache (`request-tracking-api.adoc:360-402`), but not that a single client can fill it.
+
+This is rated MINOR, because NiFi's own HTTP processors do not limit connections either, and because the memory was not measured.
+
+*Recommendation:* limit the connections with Jetty's `NetworkConnectionLimit`.
+Refuse requests with too many parameters or headers.
+The HTTP library of the gateway already has a class for this, `RequestCollectionValidator`, but the gateway does not use it.
+Its default limits, 100 parameters and 50 headers, fit well; the strict ones, 20 of each, can be too low for requests that come through a proxy.
+Say in the documentation that an anonymous tracked route lets anybody push out the entries of others.
+
+[[_sec_104]]
+=== SEC-104 — Web pages can use `local-only` routes through a browser on the gateway host
+
+* Severity: MINOR | Category: cross-site requests | Evidence: executed (requests as a browser sends them), source (no check)
+* Location: GRH `:417-421`
+
+`local-only` accepts every request from the loopback address.
+A browser on the same machine sends such requests too, also when a foreign web page asks it to.
+The gateway checks neither `Origin` nor `Sec-Fetch-Site` nor the host name.
+
+Test: a `POST` with the origin of a foreign site and the type `text/plain` was answered with 202 and reached the flow.
+A `GET` with a foreign host name, as it occurs in an attack through name resolution (DNS rebinding), was answered with 200.
+
+*Consequence:* on a developer's machine or a server with a desktop, visiting a web page can be enough to start a flow, and with DNS rebinding also to read answers, for example those of `/metrics`.
+Chrome from version 142 asks the user first when a public page wants to reach the own machine (by its documentation, not tried); a form that the page submits is not listed there.
+Servers without a browser are not affected.
+
+*Recommendation:* for `local-only`, refuse requests with a foreign `Origin` or `Sec-Fetch-Site: cross-site`, and accept only `localhost` and loopback addresses as host.
+
+[[_sec_105]]
+=== SEC-105 — Whoever knows a trace ID can read and change the request behind it
+
+* Severity: MINOR | Category: missing owner check | Evidence: executed, source (effect on a flow with `Notify`)
+* Location: `nifi-cuioss-rest-processors/.../rest/handler/StatusEndpointHandler.java:94-111`; `AttachmentsEndpointHandler.java:184-243`; `ApiRouteHandler.java:163`
+
+`/status/{traceId}` and `/attachments/{parentTraceId}` do not compare the caller with the client that sent the original request.
+The caller's token is available at both places, but it is not used for this.
+
+Test with two clients, each with a valid token of its own:
+
+* The second one read the status of the first one's request.
+* It added an attachment, and the request changed to `PROCESSED`.
+* After it had used up the allowed number, the first client got 409 "Attachment limit reached".
+
+The endpoints do not ask for the role of the original route either.
+If the original request needed the role `ADMIN`, an upload needs only what `/attachments` itself requires, by default any valid token.
+With `tracking-mode=attachments` the stored entry contains the name of the route, so the check would be possible there; for simple tracking the name would have to be stored first (`ApiRouteHandler.java:246`).
+
+`X-Parent-Trace-Id` is related.
+The gateway accepts any text for it, including HTML, stores it, puts it into the attribute `rest.trace.parent.id`, and returns it from `/status`.
+The attachment guide uses this attribute as the name of a signal (`AttachmentMergeGuide.adoc:152`).
+For uploads the value comes from the checked path, so the flow of the guide is safe.
+A flow that sends other tracked requests to the same `Notify` can be deceived.
+
+*Consequence:* the random ID is the only protection.
+It cannot be guessed, but it appears in the log, in attributes, in provenance and in the `Location` header.
+The August review recorded this as an observation (xref:follow-up-august-2026.adoc[GW-26 of that review]).
+No document tells clients that the ID must be kept secret.
+
+*Recommendation:* store issuer and subject with the request and compare them, and check the roles of the original route.
+Otherwise, document that the ID works like a password.
+Accept only a UUID in `X-Parent-Trace-Id`.
+
+[[_sec_106]]
+=== SEC-106 — The documents set up the status store without any protection
+
+* Severity: MINOR | Category: insecure default in the documentation | Evidence: source
+* Location: `doc/reference/request-tracking-api.adoc:348-358`; `doc/guides/AttachmentMergeGuide.adoc:124-128`; `doc/reference/configuration.adoc:226-229`
+
+The first document says how to create the server for the status store: choose a port and enable it.
+The guide names the server as a prerequisite, and the reference asks for the client service.
+None of them says a word about protection.
+NiFi then listens on all network interfaces (`EventCacheServer.java:35`, `:95`), without encryption and without asking who is calling (`AbstractCacheServer.java:53-59`).
+
+*Consequence:* everybody who reaches port 4557 can list all trace IDs, read every status and overwrite it.
+That also removes the only protection from <<_sec_105,SEC-105>>.
+The gateway believes what is in the store, including the allowed number of attachments.
+
+*Recommendation:* add a step to all three documents: select an SSL Context Service on the server and on the client.
+NiFi then requires a client certificate (`EventCacheServer.java:97`).
+Mention that the port must not be reachable from outside.
+
+[[_sec_109]]
+=== SEC-109 — Values called "sanitized" can still contain SQL, shell commands and HTML
+
+* Severity: MINOR | Category: injection, misleading documentation | Evidence: executed
+* Location: `doc/architecture/gateway.adoc:13`, `:279-286`; GRH `:512-562`
+
+The first step of the gateway is called "Input Sanitization"; for forwarded headers the document also speaks of "injection guards".
+It protects the HTTP layer against path traversal and, with the exceptions in xref:code-review-rest-gateway.adoc#_gw_116[GW-116] and xref:code-review-rest-gateway.adoc#_gw_129[GW-129], against line breaks and null bytes.
+It does not make values safe for the systems behind the flow:
+
+[cols="2,3"]
+|===
+| Source | What reaches the attributes unchanged
+
+| Path parameter
+| Quotes, semicolons, `$(…)`, backticks, pipes, HTML tags, and texts that look like NiFi expressions
+
+| Header
+| The same
+
+| Query value
+| Most of these are refused, but not `$(…)`. A value that is encoded twice passes completely (xref:code-review-rest-gateway.adoc#_gw_129[GW-129]).
+|===
+
+This is normal for a gateway.
+The problem is that the attribute table of the same document has no warning, and that the word "sanitized" suggests the opposite.
+
+*Consequence:* a flow developer who builds an SQL statement or a command from `rest.api.pathparam.userId` relies on a check that does not exist.
+
+*Recommendation:* add a warning to the attribute table: all `+http.*+`, `+rest.api.pathparam.*+`, `rest.trace.parent.id` and `+jwt.content.*+` attributes are input from outside.
+Show the safe way, for example parameters in `PutSQL`.
+Use `{name:regex}` in the examples for path parameters; it becomes reliable once xref:code-review-rest-gateway.adoc#_gw_114[GW-114] and <<_sec_130,SEC-130>> are repaired.
+
+[[_sec_110]]
+=== SEC-110 — The schema check does not notice duplicate names, misspelled rules, unreadable patterns and a wrong encoding
+
+* Severity: MINOR | Category: hidden trap (fails open) | Evidence: executed (all but the encoding), source (encoding)
+* Location: `nifi-cuioss-rest-processors/.../rest/validation/JsonSchemaValidator.java:61-68`, `:107-109`; json-schema 1.9.1 `AbstractEvaluatorFactory.java:41-45`, `JakartaJsonNode.java:98-103`
+
+* *Duplicate names:* JSON allows the same name twice in one object. The check uses the last value, and the flow gets the unchanged text with both. With `"maximum": 100` for `amount`, a body with 999999 first and 1 second was accepted. A program behind the flow that uses the first value gets the number that should have been stopped.
+* *Misspelled rules:* unknown keywords are ignored, as the standard says. A schema with `requierd` instead of `required` is accepted and does not check for missing fields.
+* *A `pattern` that Java cannot read* is dropped without a message. The text is no longer compared with it; the other rules of the field still apply. Schemas are often written and tried with JavaScript, where for example `++^[^[\]]+$++` and `++^\p{Letter}+$++` are correct. Java refuses both, and the library hides the error. In `patternProperties`, one such name switches off all rules of the block.
+* *One closing brace too many:* the library reads only the first JSON value of the schema, as it does with a body (xref:code-review-rest-gateway.adoc#_gw_102[GW-102]). In `+{"type":"object"}, "required":["amount"]}+` everything after the first closing brace is ignored, and no field is required any more. The gateway starts without a message.
+* *Almost any JSON object is a schema:* if the setting points to the wrong JSON file, the gateway starts and checks only whether the body is JSON.
+* *Wrong encoding:* the check reads the body as UTF-8 and silently replaces broken bytes. The flow gets the original bytes, together with the `Content-Type` of the client, which can name another `charset`. A program that follows it reads another text than the one that was checked.
+
+*Recommendation:* refuse bodies with duplicate names and bodies that are not valid UTF-8.
+On routes with a schema, answer with 415 if the `Content-Type` is not JSON or names a `charset` other than UTF-8, and accept types such as `application/problem+json`.
+The Endpoint Tester sends no `Content-Type` today and has to be changed first, and the release notes should mention the new rule.
+When the gateway starts, read every schema to its end, compile every `pattern` and every name in `patternProperties`, and do not start if text is left over or a pattern fails.
+Switching on the check of `format` (xref:code-review-rest-gateway.adoc#_gw_113[GW-113]) also makes the library refuse such patterns at the start (tested with the same calls that the gateway makes), but its message names neither the pattern nor the route.
+Log a WARN for keywords the standard does not know, and for a schema without a single rule.
+
+[[_sec_107]]
+=== SEC-107 — The log does not say who sent an accepted request
+
+* Severity: MINOR | Category: logging, audit | Evidence: executed, source (NiFi's request log)
+* Location: `nifi-cuioss-rest-processors/.../rest/RestApiLogMessages.java:55-65`, `:91-95`; GRH `:283`, `:308-312`, `:495`
+
+For an accepted request the gateway writes three messages (REST-3, REST-9, REST-4) with method, path, route and address.
+None contains the subject or the issuer of the token.
+The same is true for the refusal because of a missing role (REST-101).
+The JWT processor does it better: its message for a missing role names both.
+
+Requests from the Endpoint Tester are harder still to trace.
+On a route with `local-only`, the gateway logs them as "Authentication successful" from 127.0.0.1, although no token was sent.
+The servlet writes a message only if it refuses a request, not if it sends one.
+NiFi's own request log names the user and the time, but not the route or the method, because these are in the body of the call.
+
+*Consequence:* after an incident the log cannot answer who triggered a flow.
+The information exists only in the FlowFile attributes and in provenance, which NiFi deletes after some time.
+Behind a proxy the log names only the proxy, unless `trusted-proxies` is set, and then a client that reaches the gateway directly can forge the address (xref:code-review-rest-gateway.adoc#_gw_115[GW-115]).
+
+*Recommendation:* add subject and issuer to REST-9 and REST-101, with line breaks removed (xref:code-review-jwt-core.adoc#_core_105[CORE-105]).
+Log user, processor, method and path for every test request.
+
+[[_sec_120]]
+=== SEC-120 — NiFi never shows the warnings of this project
+
+* Severity: MINOR | Category: logging and alerting | Evidence: source
+* Location: every message through `CuiLogger`; `nifi-cuioss-processors/.../MultiIssuerJWTTokenAuthenticator.java:105` is the only place that uses the logger of NiFi, and only to load texts
+
+NiFi shows a problem as a bulletin: a mark at the component, an entry on the bulletin board, and input for monitoring.
+It takes bulletins only from the logger that it gives to each component (`getLogger()`).
+Both processors and the controller service write all messages directly to the log file `nifi-app.log`.
+Only what NiFi reports itself is visible: a component that cannot be started (NiFi 2.13.0, `StandardProcessorNode.java:1849`, `StandardControllerServiceNode.java:754-755`), and an exception that nobody catches while a processor runs (`ConnectableTask.java:287-294`).
+
+Nothing in NiFi shows, for example:
+
+* an issuer that was skipped because of a mistake,
+* a configuration file that could not be read,
+* an unknown `auth-mode`, or `none` together with required roles,
+* keys that cannot be refreshed,
+* a series of refused tokens, a full queue or a failing status store.
+
+*Consequence:* the component is green although an issuer is missing, a protection has disappeared (<<_sec_103,SEC-103>>), or an old key stays valid (xref:code-review-jwt-core.adoc#_core_106[CORE-106]).
+Whoever watches NiFi with its own means does not notice it.
+This also weakens the recommendations of this review that advise to log a WARN.
+
+*Recommendation:* write the warnings and errors about configuration, keys and failures also through `getLogger()`.
+Leave out single refused tokens, because a client could flood the board with them.
+Say in the documentation that `nifi-app.log` has to be watched.
+
+[[_sec_122]]
+=== SEC-122 — After a failed token check, the UI can show wrong results for other components
+
+* Severity: MINOR | Category: state shared between users | Evidence: executed
+* Location: `nifi-cuioss-ui/.../service/JwtValidationService.java:171-177`
+
+The token check of the UI keeps the last validator together with the settings it was made for.
+It stores the new validator first and copies the settings afterwards.
+The copy fails if a value is `null`, and NiFi returns `null` for every property that has neither a value nor a default.
+Then the new validator stays, next to the settings of the component before.
+
+In a test, component 1 was checked, and then a check of component 2 ended with a `NullPointerException`.
+From then on, component 1 was checked with the keys of component 2:
+
+[cols="3,1,2"]
+|===
+| Token, checked for component 1 | Before | After
+
+| genuine token
+| valid | invalid, "Key not found"
+
+| token signed with the key of component 2
+| invalid | *valid*
+|===
+
+*Consequence:* the tab "Token Verification" can call a forged token valid and a genuine one invalid, for all users, until a component with other settings is checked.
+A flow developer can cause this with a component of their own.
+It can also happen by accident: with a processor that has no linked service, if the issuers come from the configuration file and the servlet cannot reach NiFi at `localhost` (xref:code-review-ui.adoc#_ui_117[UI-117]).
+The gateway and the JWT processor are not affected, because they use the validator of the controller service.
+
+*Recommendation:* copy the settings first, allow `null`, and set both fields together.
+One validator per component is better still, and it also solves the lock described in <<_sec_115,SEC-115>>.
+
+[[_sec_123]]
+=== SEC-123 — Everybody who may read any component sees the routes of the configuration file
+
+* Severity: MINOR | Category: information disclosure | Evidence: executed
+* Location: GPS `:212-218`, `:931-934`, `:947-959`
+
+`/gateway/config` checks that the user may read the component in the header, but not that this component is a gateway.
+The answer always contains the routes from the configuration file.
+
+*Consequence:* in a NiFi with several teams, a user who may only read a processor of another kind gets names, paths, methods, authentication modes, required roles and scopes and the schemas of these routes.
+The list also shows which routes need no token.
+
+*Recommendation:* answer only if the component is a `RestApiGatewayProcessor`; the class name is known at this place already.
+The endpoints for test, health and metrics need the same check, because they take the port from a property that any component can have.
+
+[[_sec_128]]
+=== SEC-128 — Issuers and routes with certain names are active, but the UI does not show them
+
+* Severity: MINOR | Category: hidden trap (CWE-1321) | Evidence: executed
+* Location: `nifi-cuioss-ui/src/main/webapp/js/issuer-config.js:103-120`; `rest-endpoint-config.js:191-205`, `:745-752`, `:1824-1825`; `nifi-cuioss-common/.../jwt/util/DynamicPropertyGroupParser.java:69-86`
+
+The browser part collects issuers and routes in ordinary JavaScript objects.
+Such an object has some names from the start, and for these the code creates no entry of its own.
+
+[cols="2,2,3"]
+|===
+| Name | Issuer in the table? | Route in the table?
+
+| `+__proto__+`
+| no | no
+
+| `constructor`, `toString` and similar ones
+| no | yes, but the page stops with an error
+
+| ordinary names
+| yes | yes
+|===
+
+The server has no such problem: it accepts these names and uses the settings.
+
+*Consequence:* an issuer can be trusted, and a route can be open to everybody (`auth-mode=none`), without appearing in the UI.
+The values of an issuer named `+__proto__+` also appear in other forms as defaults; in the test, the form for a new route proposed "None" as authentication.
+Only somebody who may change the component can do this, and NiFi's own dialog shows the properties.
+
+*Recommendation:* collect the values at all these places in a `Map`, or in an object without a prototype (`Object.create(null)`).
+
+[[_sec_124]]
+=== SEC-124 — Updates reach `main`, and from there a release, without a second person
+
+* Severity: MINOR | Category: supply chain, process | Evidence: executed (settings and the last 100 merged pull requests, read on 26 December 2026)
+* Location: `.github/workflows/dependabot-auto-merge.yml:13-17`; `.github/workflows/release.yml:4-18`; branch rules of the repository
+
+The rules for `main` ask for three green checks, but for no approval.
+No person approved any of the last 100 merged pull requests; the six approvals came from a review bot.
+The release application merged 68 of them: 53 updates from Dependabot, and 15 pull requests that it had opened itself.
+The 53 updates were minor and patch versions.
+Since 27 November the setting lets major versions through as well, but those of this period were merged by hand.
+Among these 15 are eleven new versions of the shared workflows and four new versions of the library that checks tokens.
+Those four reached `main` 13 to 16 minutes after they had been proposed.
+
+The comment in `dependabot-auto-merge.yml` calls this safe, because all tests run before the merge.
+Tests show that an update breaks nothing.
+They do not show that it contains nothing harmful.
+
+A release needs no second person either.
+It starts when the version in `.github/project.yml` changes on `main`, or by hand.
+
+*Consequence:* one account that somebody has taken over, or one harmful update, is enough to change what the next release contains.
+The OpenSSF Scorecard of the project says the same: "Found 0/10 approved changesets".
+
+*Recommendation, in this repository:* let a person look at updates of the workflows, of build plug-ins and of libraries that are shipped, no matter how small the step is.
+Take major versions out of the automatic merge again, as the shared workflow does by default, and correct the comment.
+A rule that asks for an approval is not enough, because the release application may bypass the rules.
+Protect the tags of releases with a rule.
+
+*Recommendation, in the shared workflows of the organization:* ask a second person before anything is published, with a GitHub environment.
+This works for every way into `main`.
+
+[[_sec_125]]
+=== SEC-125 — An operator cannot check whether a NAR file comes from this project
+
+* Severity: MINOR | Category: supply chain, documentation | Evidence: executed (releases, tags, Maven Central), source (documents)
+* Location: `README.adoc:62-72`; `pom.xml:765-787`
+
+A NAR file runs with all rights of NiFi, so its origin matters.
+Maven Central holds a signature and checksums for both files (checked for 0.8.1).
+No document mentions them, and neither this repository nor the one of the organization names the fingerprint of the signing key.
+Without it, a signature proves nothing.
+
+Other usual means are missing:
+
+* The GitHub releases contain neither files nor checksums (xref:build-ci-container-review.adoc#_bld_114[BLD-114]).
+* There is no list of the included libraries (SBOM) and no signed statement about where and how the files were built.
+* The tag `0.8.1` shows the source of `0.9.0-SNAPSHOT`. The commit that was built has the tag `nifi-extensions-0.8.1`.
+
+*Consequence:* whoever gets the files from a mirror or a colleague cannot notice a changed one.
+
+*Recommendation, in this repository:* add a section "Check the download" to the README with the fingerprint and the command, attach both NAR files and their checksums to each release, and create an SBOM in the profile `release`.
+
+*Recommendation, in the shared workflows of the organization:* publish the fingerprint in one permanent place, let the release job create a signed statement about the build, and put the short tag on the commit that was built.
+
+[[_sec_126]]
+=== SEC-126 — GitHub's vulnerability alerts cannot see four of the nine shipped libraries
+
+* Severity: MINOR | Category: supply chain, false security | Evidence: executed (export of the dependency list), source (GitHub documentation)
+* Location: `pom.xml:161-175`; settings of the repository
+
+GitHub can warn about a library only when it knows the version.
+It reads the POM files, but does not resolve versions that come from an imported BOM, or libraries that come with other libraries.
+
+[cols="2,2,3"]
+|===
+| Library | In GitHub's list | What it does here
+
+| dsl-json
+| missing
+| reads the content of every token
+
+| SnakeYAML
+| without a version
+| reads the configuration file
+
+| cui-http, cui-java-tools
+| without a version
+| check paths and headers, send HTTP requests, helper functions
+|===
+
+Jetty, which NiFi provides, has no version in the list either.
+
+*Consequence:* when a flaw in one of them is published, no alert appears.
+The short list of open alerts looks better than it is.
+The dependency review of pull requests is built on the same list.
+
+*Recommendation:* switch on "Automatic dependency submission" for Maven in the settings of the repository, or send the resolved list from a job on `main`.
+Check afterwards that all nine libraries are listed with their version.
+
+[[_sec_127]]
+=== SEC-127 — The example flow that three documents point to contains settings nobody should copy
+
+* Severity: MINOR | Category: insecure example | Evidence: source
+* Location: `README.adoc:124`; `doc/guides/MultiIssuerJWTTokenAuthenticatorGuide.adoc:226-242`; `doc/guides/AttachmentMergeGuide.adoc:189-196`; `integration-testing/src/main/docker/nifi/conf/flow.json` (lines in the table)
+
+The documents call the flow of the test environment "a complete NiFi flow definition that demonstrates the processor", a "sandbox" and a "working flow".
+The headings speak of a test flow and a sandbox, but no document says that the settings are made for tests only.
+
+[cols="3,1,4"]
+|===
+| Setting | Line | Effect outside the test environment
+
+| `trust-all` is on, and all private networks are trusted proxies
+| 969, 970
+| Every client that reaches the gateway directly can choose the address in the log and the host name in the answers (xref:code-review-rest-gateway.adoc#_gw_115[GW-115]).
+
+| No `audience`
+| 2657-2659
+| Tokens for any other application are accepted (xref:code-review-jwt-core.adoc#_core_104[CORE-104]).
+
+| `HandleHttpRequest` without TLS
+| 45
+| Tokens travel in clear text.
+
+| Map cache without TLS
+| 2713
+| Everybody on the network can read and change the status (<<_sec_106,SEC-106>>).
+
+| `LogAttribute` without a filter
+| 195, 243
+| The complete token is written to the log, twice: as `jwt.token` and as `http.headers.Authorization`.
+
+| `AttributesToJSON` with `jwt\..*`
+| 375, 431
+| The complete token is part of the answer.
+
+| Passwords of the key stores
+| 2592, 2595
+| They are in the file in clear text.
+|===
+
+*Consequence:* whoever starts with this flow gets a gateway with weak settings, and no document says so.
+
+*Recommendation:* say at all three places that the flow is for tests only, and list these points.
+Set "Attributes to Ignore Regular Expression" to `(?i)jwt\.token|http\.headers\.authorization` in both `LogAttribute` processors, and leave `jwt.token` out of both `AttributesToJSON` processors.
+Offer a small separate example with `audience`, TLS and `bearer`.
+
+== Observations
+
+[[_sec_111]]
+=== SEC-111 — The limits of the token check are not documented
+
+* Severity: INFO | Category: documentation | Evidence: executed (`cnf`, `crit`, withdrawn key), source
+* Location: `doc/reference/configuration.adoc`; token-sheriff 0.9.10 `IssuerConfig.java:94`, `HttpJwksLoaderConfig.java:70`
+
+These properties are usual, but an operator has to know them:
+
+* A token that was withdrawn at the identity provider stays valid until it expires. There is no request to the provider.
+* It is accepted for another 60 seconds after its expiry. The project offers no setting for this.
+* A key that the provider withdraws is accepted until the next refresh and 5 minutes longer, so for up to 65 minutes by default. Only disabling and enabling the service removes it at once.
+* An accepted token is remembered, and its signature is not checked again until it expires. If the provider withdraws the key, known tokens continue to work.
+* The kind of a token is not checked (<<_sec_118,SEC-118>>).
+* Tokens that are bound to a key of the client (claim `cnf`) are accepted like ordinary ones, so a stolen token can be used without the key.
+* The header `crit`, which marks extensions a receiver must understand, is not looked at. RFC 7515 asks for a refusal.
+
+*Recommendation:* add these points to the page on security that xref:documentation-review.adoc#_doc_126[DOC-126] recommends, together with the advice to use short lifetimes.
+
+[[_sec_112]]
+=== SEC-112 — The UI offers a way to get tokens that is no longer recommended
+
+* Severity: INFO | Category: outdated practice | Evidence: source
+* Location: GPS `:115-118`; `nifi-cuioss-ui/src/main/webapp/js/endpoint-tester.js:86-88`
+
+The Endpoint Tester asks for the user name and password of a person and sends them through the NiFi server to the identity provider (grant type `password`).
+RFC 9700, section 2.4, says that this grant must not be used.
+It is preselected, because it is the first entry in the list.
+
+*Recommendation:* preselect `client_credentials`, and mark the other one as "for test users only".
+
+[[_sec_113]]
+=== SEC-113 — Smaller points
+
+* Severity: INFO | Category: hardening | Evidence: executed (first, third and last point), source
+* Location: GRH `:229-237`, `:431`; `nifi-cuioss-common/.../jwt/util/TokenClaimMapper.java:57-59`; `nifi-cuioss-ui/.../servlets/ProcessorIdValidationFilter.java`; token-sheriff 0.9.10 `ExpirationValidator.java:69`
+
+* For a route with only `local-only`, a remote client gets 401 with "requires local access or Bearer token" and a header that asks for a token. A token does not help there; 403 would be right.
+* Every request to an unknown path writes a WARN, without a token and without a limit. The log files are limited in size, so a scanner does not fill the disk, but it pushes out older entries.
+* A small request with a wrongly encoded query (xref:code-review-rest-gateway.adoc#_gw_116[GW-116]) is answered with 500, without a token. It writes an ERROR with a complete stack trace and raises the counter for faults of the server, so a stranger can trigger alarms.
+* All claims of a token except six become attributes (`jwt.content.*`) and are stored in provenance, among them names and email addresses. There is no setting to limit this.
+* A token in the query (`access_token`) is not used for the login, which is right, but it is stored as an attribute.
+* The two filters of the UI run before NiFi's login, because NiFi adds its own filter last (NiFi 2.13.0, `JettyServer.java:1043-1052`). Somebody without a login who leaves out the header with the component ID, or sends a malformed one, gets 400 instead of 401 and can write WARN entries into the log without a limit. The values are cleaned.
+* If the log level of the token library is set to DEBUG, it writes all claims of every token into the log, among them names and email addresses, but never the token itself.
+
+[[_sec_133]]
+=== SEC-133 — Security fixes are announced only as lines in the release notes
+
+* Severity: INFO | Category: supply chain, communication | Evidence: executed
+* Location: release notes of 0.8.0; security advisories of the repository
+
+Release 0.8.0 closed several security gaps in the UI and in the token check.
+The release notes list them as pull requests under "Security", without the affected versions.
+The project has never published a security advisory.
+Tools that warn operators about old versions, such as Dependabot, need one.
+
+*Consequence:* operators of 0.7.0 and older get no warning.
+The notes also do not say that both NAR files have to be replaced (xref:build-ci-container-review.adoc#_bld_106[BLD-106]).
+
+*Recommendation:* publish an advisory with the affected versions for each closed gap.
+Private reporting is already switched on.
+
+[[_existing_findings]]
+== Security findings of the other reports
+
+Sorted by the OWASP Top 10 of 2025.
+
+[cols="2,5"]
+|===
+| Risk | Findings
+
+| A01 Broken access control
+| xref:code-review-rest-gateway.adoc#_gw_103[GW-103], xref:code-review-rest-gateway.adoc#_gw_104[GW-104], xref:code-review-rest-gateway.adoc#_gw_105[GW-105], xref:code-review-rest-gateway.adoc#_gw_106[GW-106], xref:code-review-rest-gateway.adoc#_gw_133[GW-133], xref:code-review-jwt-core.adoc#_core_103[CORE-103], xref:code-review-jwt-core.adoc#_core_112[CORE-112], xref:code-review-jwt-core.adoc#_core_114[CORE-114], xref:code-review-jwt-core.adoc#_core_117[CORE-117], xref:code-review-ui.adoc#_ui_116[UI-116], xref:code-review-ui.adoc#_ui_119[UI-119], xref:code-review-jwt-core.adoc#_core_122[CORE-122], xref:code-review-ui.adoc#_ui_123[UI-123], xref:code-review-ui.adoc#_ui_147[UI-147], xref:documentation-review.adoc#_doc_104[DOC-104], xref:build-ci-container-review.adoc#_bld_130[BLD-130]
+
+| A02 Security misconfiguration
+| xref:code-review-jwt-core.adoc#_core_101[CORE-101], xref:code-review-jwt-core.adoc#_core_104[CORE-104], xref:code-review-jwt-core.adoc#_core_109[CORE-109], xref:code-review-jwt-core.adoc#_core_110[CORE-110], xref:code-review-jwt-core.adoc#_core_111[CORE-111], xref:code-review-jwt-core.adoc#_core_118[CORE-118], xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_124[UI-124], xref:code-review-ui.adoc#_ui_125[UI-125], xref:code-review-ui.adoc#_ui_128[UI-128], xref:code-review-ui.adoc#_ui_149[UI-149], xref:build-ci-container-review.adoc#_bld_105[BLD-105], xref:build-ci-container-review.adoc#_bld_123[BLD-123], xref:documentation-review.adoc#_doc_106[DOC-106], xref:documentation-review.adoc#_doc_137[DOC-137]
+
+| A03 Software supply chain
+| xref:build-ci-container-review.adoc#_bld_106[BLD-106], xref:build-ci-container-review.adoc#_bld_114[BLD-114], xref:build-ci-container-review.adoc#_bld_121[BLD-121], xref:build-ci-container-review.adoc#_bld_127[BLD-127], xref:build-ci-container-review.adoc#_bld_128[BLD-128]
+
+| A04 Cryptographic failures
+| xref:code-review-rest-gateway.adoc#_gw_119[GW-119], xref:code-review-rest-gateway.adoc#_gw_132[GW-132], xref:code-review-jwt-core.adoc#_core_106[CORE-106], xref:documentation-review.adoc#_doc_109[DOC-109]
+
+| A05 Injection
+| xref:code-review-rest-gateway.adoc#_gw_102[GW-102], xref:code-review-rest-gateway.adoc#_gw_112[GW-112], xref:code-review-rest-gateway.adoc#_gw_116[GW-116], xref:code-review-rest-gateway.adoc#_gw_129[GW-129], xref:code-review-rest-gateway.adoc#_gw_135[GW-135], xref:code-review-jwt-core.adoc#_core_105[CORE-105], xref:documentation-review.adoc#_doc_103[DOC-103]
+
+| A06 Insecure design
+| xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_148[UI-148]
+
+| A07 Authentication failures
+| xref:code-review-rest-gateway.adoc#_gw_127[GW-127], xref:code-review-jwt-core.adoc#_core_116[CORE-116], xref:code-review-ui.adoc#_ui_133[UI-133]
+
+| A08 Software and data integrity
+| xref:build-ci-container-review.adoc#_bld_101[BLD-101], xref:build-ci-container-review.adoc#_bld_102[BLD-102]
+
+| A09 Logging and alerting
+| xref:code-review-jwt-core.adoc#_core_105[CORE-105], xref:code-review-rest-gateway.adoc#_gw_115[GW-115], xref:code-review-rest-gateway.adoc#_gw_135[GW-135], xref:code-review-ui.adoc#_ui_131[UI-131], xref:documentation-review.adoc#_doc_107[DOC-107]
+
+| A10 Exceptional conditions
+| xref:code-review-rest-gateway.adoc#_gw_101[GW-101], xref:code-review-rest-gateway.adoc#_gw_107[GW-107], xref:code-review-rest-gateway.adoc#_gw_108[GW-108], xref:code-review-rest-gateway.adoc#_gw_109[GW-109], xref:code-review-rest-gateway.adoc#_gw_111[GW-111], xref:code-review-rest-gateway.adoc#_gw_118[GW-118], xref:code-review-rest-gateway.adoc#_gw_130[GW-130], xref:code-review-rest-gateway.adoc#_gw_134[GW-134], xref:code-review-rest-gateway.adoc#_gw_136[GW-136], xref:code-review-jwt-core.adoc#_core_102[CORE-102], xref:code-review-jwt-core.adoc#_core_108[CORE-108], xref:code-review-ui.adoc#_ui_102[UI-102], xref:code-review-ui.adoc#_ui_103[UI-103], xref:code-review-ui.adoc#_ui_105[UI-105], xref:code-review-ui.adoc#_ui_106[UI-106], xref:code-review-ui.adoc#_ui_111[UI-111], xref:code-review-ui.adoc#_ui_113[UI-113], xref:code-review-ui.adoc#_ui_120[UI-120], xref:build-ci-container-review.adoc#_bld_107[BLD-107]
+|===
+
+Some documents and comments promise more protection than there is: see the table of promises above, xref:documentation-review.adoc#_doc_113[DOC-113], xref:documentation-review.adoc#_doc_114[DOC-114] and xref:documentation-review.adoc#_doc_130[DOC-130].
+
+The tests and checks that should notice a loss of protection have gaps of their own: xref:test-quality-java.adoc#_tqj_101[TQJ-101] to xref:test-quality-java.adoc#_tqj_104[TQJ-104], xref:test-quality-java.adoc#_tqj_106[TQJ-106], xref:test-quality-java.adoc#_tqj_108[TQJ-108], xref:test-quality-js-e2e-integration.adoc#_tqf_101[TQF-101] to xref:test-quality-js-e2e-integration.adoc#_tqf_104[TQF-104], xref:test-quality-js-e2e-integration.adoc#_tqf_108[TQF-108], xref:test-quality-js-e2e-integration.adoc#_tqf_109[TQF-109], xref:test-quality-js-e2e-integration.adoc#_tqf_116[TQF-116] and xref:build-ci-container-review.adoc#_bld_110[BLD-110].
+
+== Verified and correct
+
+*Token check*
+
+* Unsigned tokens, tokens signed with a shared secret, RSA keys below 2048 bits and keys that are embedded in the token are refused. 469 unsigned or damaged inputs were tried, and none was accepted.
+* With `audience` and `client-id` set, only the exact values pass. 384 signed tokens with unusual values in the claims were tried.
+* A token of one issuer that names another one is refused, and so are other spellings of an issuer.
+* The memory for accepted tokens compares the whole token, not only its hash.
+* The download of the keys is limited to 256 KB, and redirects are followed only to the same scheme, host and port. The time limit covers only the way to the response headers (<<_sec_114,SEC-114>>).
+* On routes with `bearer`, nothing reaches the flow if the token check fails for any reason. On `local-only`, a local request continues without a token (xref:code-review-rest-gateway.adoc#_gw_106[GW-106]). The JWT processor uses `authentication-failed` or leaves the FlowFile in the queue.
+* Neither this project nor the token library writes a complete token into the log, not even at the level DEBUG.
+
+*Gateway*
+
+* The token is checked before the body is read, and before the client learns which methods exist.
+* No header can make a remote client local.
+* A client cannot overwrite the other attributes of a FlowFile, because all names from clients get a prefix. Three attributes take their value from a header: `mime.type`, `rest.trace.parent.id` and, if `trusted-proxies` is set, `http.remote.host` (xref:code-review-rest-gateway.adoc#_gw_115[GW-115]).
+* Other spellings of a path do not lead around an access rule of the gateway, apart from xref:code-review-rest-gateway.adoc#_gw_133[GW-133] (executed: upper case, double slashes, trailing slash, encoded slashes and dots, null byte). Rules of a proxy in front can be passed (<<_sec_129,SEC-129>>).
+* Unusual methods such as `TRACE` and `CONNECT` are refused.
+* Requests with contradictory lengths, with a length and chunked encoding together, with an unknown transfer encoding, with folded lines or with another host in the address are refused (executed). Not refused are two `Authorization` headers and repeated query parameters (the first one counts), methods in lower case, and the spellings in <<_sec_129,SEC-129>>.
+* A request with 1,500 parameters or 1,100 headers takes about as long as a small one before the login (7 to 10 milliseconds, executed).
+* The error message for a schema file that cannot be used shows almost nothing of its content: at most the code of one character, or the values of `$id` and `$schema`.
+
+*User interface*
+
+* Without a login no request reaches a servlet, if NiFi demands one. NiFi puts its own protection in front of the servlets of every extension; only the two filters of this project run earlier (<<_sec_113,SEC-113>>).
+* Requests from foreign pages fail, because every call needs a header that a browser does not send without permission. In addition, NiFi refuses calls that change something if the browser marks them as coming from another site, and it checks a token of its own if the login is kept in a cookie. The only endpoint without the header returns the path prefix of the proxy.
+* Hostile text in settings, answers, token contents and error messages was shown in 15 views. No element and no handler was created (executed).
+* No token, password or secret is stored in the browser, and none is written to the log completely. At the level DEBUG, the first eight characters of a checked token appear there.
+
+*Configuration*
+
+* The configuration file is read in a way that cannot create arbitrary Java objects.
+* While the service runs, the file is not read again, so a damaged file has no effect at first. The next start begins without the old settings (<<_sec_103,SEC-103>>).
+
+*Supply chain*
+
+* Pull requests from forks and from Dependabot get none of the keys for publishing, and their caches are not used by `main`. The cache of `main` itself is a different matter (<<_sec_116,SEC-116>>).
+* Both NAR files on Maven Central have a signature and checksums (checked for 0.8.1).
+* No published advisory affects the library versions in the archives (26 December 2026). SnakeYAML and Parsson have older entries, all fixed before the versions used here. The project's own `cui-*` and `token-sheriff` libraries were not looked up.
+* The only open alert, for `jjwt-impl`, concerns a library that is used only in tests. A second one, for `parse5` in the test tools, was open at the reviewed commit and was closed on 25 December (#748). <<_sec_126,SEC-126>> limits what a short list says.
+* Neither the current files nor the history contain real credentials. The passwords and keys in the repository belong to the tests and the test environment.
+* Secret scanning, push protection and private reporting of vulnerabilities are switched on.
+
+== Not checked
+
+* No attack on a running NiFi was carried out. The tests used the real classes of the gateway with a real server socket, and the servlets with a stand-in for NiFi, but not a complete installation.
+* No real identity provider, proxy or browser and no cluster was used. Statements about them follow from the source or from the standards.
+* Most tests ran on Java 25. The official NiFi image uses Java 21; for the findings that depend on the version, its source was read.
+* Memory and long runs under load were not measured.
+* The libraries were read where a finding depends on them, not completely.
+* No scanner for container images or static security analysis was available. The project itself runs SonarCloud, but not CodeQL.
+* The settings of the organization on GitHub were not checked. The keys for publishing are secrets of the organization, so other repositories may be able to use them too.
+
+== Second review
+
+Two reviewers, who did not know the earlier work, tried to disprove every finding, the verdict, all tables and the list of correct points.
+The text above is the corrected version.
+
+[cols="3,1"]
+|===
+| Result | Findings
+
+| Confirmed as written | 11
+| Confirmed, text corrected | 22
+| Severity changed | 0
+| Refuted | 0
+|===
+
+The most important corrections:
+
+* One situation was marked as closed and is open: if Java cannot read a `pattern` in a schema, the gateway starts without this rule (<<_sec_110,SEC-110>>).
+* The repair that was first recommended for <<_sec_116,SEC-116>> would have stopped every release, because one step ignores the switch for npm. It would also have closed only one of two ways to the keys: the snapshot job starts Maven from a cache that the job with npm has written.
+* The setting recommended for <<_sec_127,SEC-127>> would have left the token in the log under a second name.
+* <<_sec_128,SEC-128>> named only issuers. A route that is open to everybody can be missing in the UI as well.
+* <<_sec_102,SEC-102>>: a `^` at the start of a pattern is not always enough, and Jetty does leave a trace in the log.
+* <<_sec_103,SEC-103>>: a file that is cut can also cost a route its required roles, not only an issuer its audience.
+* <<_sec_124,SEC-124>>: the six approvals came from a review bot, and none of the automatic updates was a major version.
+* The first version called the attribute `http.remote.host` safe from clients. With `trusted-proxies` a client can choose it (xref:code-review-rest-gateway.adoc#_gw_115[GW-115]).
+* <<_sec_101,SEC-101>>: the first test had used a stand-in for the token check, and the report did not say so. The test was repeated with the real service.
+
+No running NiFi, no real browser and no cluster was used.

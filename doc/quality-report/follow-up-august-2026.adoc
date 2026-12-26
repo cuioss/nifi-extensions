@@ -1,0 +1,221 @@
+= What Became of the August Findings
+:toc: left
+:toclevels: 2
+
+The quality review of 15 August 2026 (commit `62313b0`) reported 119 findings.
+Its reports were later removed from the repository as an outdated snapshot; they are still in the Git history.
+This page says what became of each finding by commit `35bcb05`, and where the open ones are described now.
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+The numbers of this review start at 101, so an old and a new ID cannot be confused.
+
+== Verdict
+
+21 of the 119 findings are fixed and 10 partly.
+66 are open, among them 10 of the 17 that were rated MAJOR.
+The user interface and the documentation improved most.
+In the gateway and in the tests, no finding has been fixed completely.
+
+Thirteen August statements were wrong, in whole or in part.
+Ten of them concern tests: eight of these were praise, and one was an all-clear.
+The reason is the method: in August the tests were read.
+This time the code was changed on purpose to see which test notices it (xref:test-quality-java.adoc[Java test quality], "How the tests were tested"), and the logs of complete build runs were read to see what the tests really reach.
+
+Some findings have another severity today than in August, in both directions, because this review uses its own scale.
+
+[cols="4,1,1,1,1,1,1,1,1"]
+|===
+| Area | Fixed | Partly fixed | Open | Accepted | Was wrong | Still true | Obsolete | Total
+
+| JWT core | 4 | 4 | 11 | 1 | 3 | 1 | - | 24
+| REST gateway | - | - | 22 | 3 | - | 1 | - | 26
+| User interface | 7 | 5 | - | - | - | 1 | 1 | 14
+| Java tests | - | - | 12 | - | 3 | - | - | 15
+| JavaScript, browser and integration tests | - | - | 10 | - | 7 | - | - | 17
+| Documentation | 10 | 1 | 11 | - | - | 1 | - | 23
+| *Total* | *21* | *10* | *66* | *4* | *13* | *4* | *1* | *119*
+|===
+
+Meaning of the states:
+
+* *Fixed*: the reported defect is gone.
+* *Partly fixed*: a part of it, or the same defect in another place, still exists.
+* *Open*: nothing relevant has changed.
+* *Accepted*: a deliberate decision, or a doubt that could be settled.
+* *Was wrong*: the August statement does not hold, in whole or in part. This includes praise that turned out to be unfounded.
+* *Still true*: a positive observation that holds.
+* *Obsolete*: no longer relevant.
+
+
+== JWT core
+
+[cols="1,1,5,1,5"]
+|===
+| ID | Severity | August title | State | Today
+
+| CORE-01 | MAJOR | Shipped example config advertises security settings that are never enforced | partly fixed | The invented settings are gone. Now the file claims that six global settings are read from it, and they are not: xref:code-review-jwt-core.adoc#_core_101[CORE-101].
+| CORE-02 | MAJOR | `name` overrides `issuer` as the issuer identifier; the example file therefore breaks validation | fixed | The code reads the identifier only from `issuer` now, and warns if there is just a `name` (`IssuerConfigurationParser.java:304-331`). The example uses `id` and `issuer` and explains that `issuer` is mandatory.
+| CORE-03 | MAJOR | Private-network opt-in silently dropped when the JWKS host is unresolvable at enable time | fixed | The permission is passed on, with a warning (`IssuerConfigurationParser.java:291-296`). What it switches off is described in xref:code-review-jwt-core.adoc#_core_122[CORE-122].
+| CORE-04 | MINOR | Asymmetric `jwks-type` guard: `jwks-type=file` with a URL source feeds a URL into `jwksFilePath` | fixed | A type that does not fit the source is corrected, with a warning (`IssuerConfigurationParser.java:345-354`).
+| CORE-05 | MINOR | Service enables successfully with zero valid issuers; misconfiguration only WARNs | was wrong | The library refuses an empty issuer list, already in the version used in August (0.9.4). The service does not start.
+| CORE-06 | MINOR | `Require Valid Token=false` bypasses required roles/scopes for token-less FlowFiles | open | xref:code-review-jwt-core.adoc#_core_112[CORE-112]
+| CORE-07 | MINOR | Audience validation disabled by default | open | Rated higher now, because a misspelled key has the same effect: xref:code-review-jwt-core.adoc#_core_104[CORE-104].
+| CORE-08 | MINOR | "'none' is never allowed" claim and algorithm allowlist are enforced solely by the library | was wrong | The promise is kept: the library refuses `none` and symmetric algorithms. As August said, nothing else checks this. An unknown name is not ignored, as August assumed, but prevents the service from starting.
+| CORE-09 | MINOR | `JwtAuthenticationConfig.allowedAlgorithms`/`requireHttpsForJwks` are dead fields with a duplicate parser | open | xref:code-review-jwt-core.adoc#_core_120[CORE-120]
+| CORE-10 | MINOR | Processor i18n bundles (including all German translations) are never loaded | open | xref:documentation-review.adoc#_doc_133[DOC-133]
+| CORE-11 | MINOR | Broad `IllegalStateException` catch conflates "CS not enabled" with any ISE → potential retry livelock | open | xref:code-review-jwt-core.adoc#_core_121[CORE-121]
+| CORE-12 | MINOR | Failed `onEnabled` leaves `authenticationConfig`/`configurationManager` populated | was wrong | NiFi calls the disable method after a failed start as well, and it clears the fields (`StandardJwtIssuerConfigService.java:221-237`). This was already so with the NiFi version used in August.
+| CORE-13 | MINOR | `allowLoopbackEgress(true)` set even when the private address is only RFC1918 | fixed | Loopback is allowed only for a name that resolves to loopback (`IssuerConfigurationParser.java:297-299`).
+| CORE-14 | MINOR | Env-var issuer IDs cannot contain underscores; silent misparse | open | xref:code-review-jwt-core.adoc#_core_118[CORE-118]
+| CORE-15 | MINOR | `enabled` disables only on literal "false"; `audience`/`client-id` accept only a single value | open | `enabled`: xref:code-review-jwt-core.adoc#_core_109[CORE-109]. A list of audiences is still taken as one text; that refuses all tokens, so it is noticed.
+| CORE-16 | MINOR | External-config static properties never influence global security settings | partly fixed | The reference says it now (`configuration.adoc:544`), the example file says the opposite: xref:code-review-jwt-core.adoc#_core_101[CORE-101].
+| CORE-17 | INFO | Raw token and all claims persist in FlowFile attributes / provenance | open | xref:code-review-jwt-core.adoc#_core_116[CORE-116]
+| CORE-18 | INFO | `jwt.error.reason` and WARN logs carry library exception messages — assumed token-free | accepted | Checked: the texts contain claims and settings, never the token. They can contain line breaks, though: xref:code-review-jwt-core.adoc#_core_105[CORE-105].
+| CORE-19 | INFO | Processor config fields are non-volatile across `@OnScheduled` → `onTrigger` threads | open | Unchanged and harmless (`MultiIssuerJWTTokenAuthenticator.java:95-98`): NiFi starts the threads after the fields are set.
+| CORE-20 | INFO | Declared-but-unwritten attribute constants and duplicated literals | open | The unused names: xref:code-review-jwt-core.adoc#_core_120[CORE-120]. The repeated texts are unchanged too, for example `jwt.token` in three classes and `AUTH-001` in two.
+| CORE-21 | INFO | Config file path is CWD-relative; hot-reload method exists but is never called | partly fixed | Path and order of the two files are documented. The reload method still has no caller: xref:code-review-jwt-core.adoc#_core_120[CORE-120].
+| CORE-22 | INFO | YAML issuers without `id`/`name` keyed by list index — identity churn on reorder | open | Worse than described, because it can switch on a disabled issuer: xref:documentation-review.adoc#_doc_121[DOC-121].
+| CORE-23 | INFO | Doc examples define issuers without an `issuer` value — they would be skipped at enable | partly fixed | Corrected in the reference, still wrong in the quick start and two guides: xref:documentation-review.adoc#_doc_101[DOC-101].
+| CORE-24 | INFO | Fail-closed and hygiene measures that are correctly implemented (positive) | still true | One exception: line breaks are removed from settings, not from the content of a token: xref:code-review-jwt-core.adoc#_core_105[CORE-105].
+|===
+
+== REST gateway
+
+[cols="1,1,5,1,5"]
+|===
+| ID | Severity | August title | State | Today
+
+| GW-01 | MAJOR | onTrigger failure path orphans tracking entries and strands clients that already got 202 | open | xref:code-review-rest-gateway.adoc#_gw_121[GW-121]
+| GW-02 | MAJOR | Required roles/scopes silently unenforced whenever the token is null (LOCAL_ONLY loopback and NONE) | open | xref:code-review-rest-gateway.adoc#_gw_106[GW-106]
+| GW-03 | MAJOR | Loopback bypass is the default for all management endpoints, including the state-mutating POST /attachments | open | xref:code-review-rest-gateway.adoc#_gw_105[GW-105]
+| GW-04 | MINOR | Token-validation internals leaked to remote clients in 401 problem detail | open | xref:code-review-rest-gateway.adoc#_gw_118[GW-118]. The 403 answer still names the missing roles as well.
+| GW-05 | MINOR | Jetty defaults left in place: Server-version header, SNI host check, idle timeout, thread pool, header limits | open | Version header xref:code-review-rest-gateway.adoc#_gw_128[GW-128], slow clients xref:code-review-rest-gateway.adoc#_gw_130[GW-130], header limits xref:code-review-rest-gateway.adoc#_gw_131[GW-131], host check xref:code-review-rest-gateway.adoc#_gw_132[GW-132].
+| GW-06 | MINOR | Default port 9443 serves plain HTTP on 0.0.0.0 unless an SSL service is configured | open | xref:code-review-rest-gateway.adoc#_gw_119[GW-119]
+| GW-07 | MINOR | Malformed query string yields 500 (HANDLER_ERROR) instead of 400 | open | xref:code-review-rest-gateway.adoc#_gw_116[GW-116]
+| GW-08 | MINOR | Unexpected RuntimeException in onTrigger silently loses an already-202'd request | open | Rated higher now, because a normal configuration triggers it: xref:code-review-rest-gateway.adoc#_gw_101[GW-101].
+| GW-09 | MINOR | Duplicate/conflicting route paths only detected at start time via constructor throw, not in customValidate | open | xref:code-review-rest-gateway.adoc#_gw_120[GW-120]
+| GW-10 | MINOR | Attachment max-count enforcement is per-node, in-memory, and resets on restart | open | xref:code-review-rest-gateway.adoc#_gw_123[GW-123]
+| GW-11 | MINOR | tracking-mode=simple{vbar}attachments with create-flowfile=false creates permanently-ACCEPTED entries | open | xref:code-review-rest-gateway.adoc#_gw_128[GW-128]
+| GW-12 | MINOR | Client-controlled X-Parent-Trace-Id persisted and echoed without format validation | open | xref:code-review-rest-gateway.adoc#_gw_128[GW-128]
+| GW-13 | MINOR | A disabled exact-match handler shadows pattern routes that would match the same path | open | xref:code-review-rest-gateway.adoc#_gw_128[GW-128]
+| GW-14 | MINOR | Query parameter *names* bypass the sanitization pipeline and become FlowFile attribute keys | open | xref:code-review-rest-gateway.adoc#_gw_116[GW-116]
+| GW-15 | MINOR | Routes (including auth-mode=none) can be injected via external config file, invisible in the flow definition | accepted | Routes from the configuration file are a documented feature. The flow definition still does not show them.
+| GW-16 | MINOR | Problem responses lack Retry-After on 503; possible double-write on mid-stream handler failure | open | Missing header xref:code-review-rest-gateway.adoc#_gw_110[GW-110], second answer xref:code-review-rest-gateway.adoc#_gw_128[GW-128].
+| GW-17 | INFO | Bearer extraction mostly solid; minor edge gaps | accepted | The code is safe in all cases tried. Tests are missing: xref:test-quality-java.adoc#_tqj_110[TQJ-110].
+| GW-18 | INFO | 404 is deliberately pre-auth, enabling unauthenticated route enumeration (documented trade-off) | accepted | Documented decision: the order is in `gateway.adoc:14-16`, the reason in a comment (`GatewayRequestHandler.java:287-289`).
+| GW-19 | INFO | Property text implies rate limiting exists; none is implemented | open | xref:documentation-review.adoc#_doc_114[DOC-114]
+| GW-20 | INFO | Naive Accept matching; HEAD unsupported everywhere | open | xref:code-review-rest-gateway.adoc#_gw_128[GW-128]
+| GW-21 | INFO | Body reading correctly bounded and post-auth; residual unread bytes rely on Jetty semantics | still true | The body is limited and read only after authentication.
+| GW-22 | INFO | Start/stop lifecycle is sound; two narrow edges | open | A failed stop still forgets the server (`JettyServerManager.java:163-183`). Without a valid route no server starts: xref:code-review-rest-gateway.adoc#_gw_120[GW-120].
+| GW-23 | INFO | Authorization/issuer-config handling well shared with the JWT processor; error-surface conventions diverge | open | The gateway still builds its requirements itself; the method made for it is unused: xref:code-review-jwt-core.adoc#_core_120[CORE-120]. Its effective token limit is the header size: xref:code-review-rest-gateway.adoc#_gw_131[GW-131].
+| GW-24 | INFO | Location header host derives from client-supplied Host header when forwarding is not honored | open | Harmless, because only the caller sees the address. `configuration.adoc:411-412` does not say that it comes from the `Host` header.
+| GW-25 | INFO | Duplicated fallback/reserved-key/choreography logic | open | All three duplicates still exist. The two lists of reserved names have moved apart since then: 14 names for the stored entry, six for the answer. The documentation mixes them up: xref:documentation-review.adoc#_doc_108[DOC-108].
+| GW-26 | INFO | Trace IDs are pure capability tokens | open | Rated higher now, because it was tried out: a second client with a valid token of its own can read the status and add attachments: xref:security-review.adoc#_sec_105[SEC-105].
+|===
+
+== User interface
+
+[cols="1,1,5,1,5"]
+|===
+| ID | Severity | August title | State | Today
+
+| UI-02 | MAJOR | `endpointCache` hit skips the per-user NiFi authorization read (IDOR on `/gateway/metrics` and `/gateway/test`) | fixed | The component is read for every request, nothing is cached (`GatewayProxyServlet.java:407-421`).
+| UI-01 | MINOR | `sanitizeHtml` does not escape quotes but is used inside double-quoted HTML attributes (attribute injection) | partly fixed | The three places are repaired. Others still build attributes as text, none of them exploitable: xref:code-review-ui.adoc#_ui_139[UI-139].
+| UI-03 | MINOR | `localhost`/`127.0.0.1`/`::1` unconditionally in the token-endpoint allowlist — loopback SSRF/port-scan oracle | fixed | Local addresses are no longer added to the allowed hosts (`GatewayProxyServlet.java:797-802`).
+| UI-04 | MINOR | JWKS-URL validation has an accepted DNS-rebinding TOCTOU window and does not constrain HTTP redirects | partly fixed | Redirects are never followed. A second check makes the gap between name lookup and connection smaller; the Javadoc promises more: xref:code-review-ui.adoc#_ui_145[UI-145].
+| UI-05 | MINOR | Attachment-timeout validation parses a value with a trailing unit — the range check is partly dead | fixed | Other time units get lost, though: xref:code-review-ui.adoc#_ui_130[UI-130].
+| UI-06 | MINOR | `updateProcessorWithStopStart` can leave a processor stopped with no restart attempt | partly fixed | The reported case is repaired: if waiting for the stop takes too long, the processor is started again. But if one of the two steps before the start fails, no start is requested, and the save is still reported as successful: xref:code-review-ui.adoc#_ui_106[UI-106]. A refused start is not shown either: xref:code-review-ui.adoc#_ui_102[UI-102].
+| UI-07 | MINOR | `processorId` accepted from the request BODY, bypassing the header-only trust narrative | fixed | Only the header counts. The Javadoc still describes the old way: xref:documentation-review.adoc#_doc_131[DOC-131].
+| UI-08 | MINOR | Standard vs gateway issuer editors duplicate save/clear/parse logic | fixed | Both editors share one function for saving and one for removing. The two parsers stay separate on purpose, because they split the keys differently (decision record 0002, compare xref:code-review-ui.adoc#_ui_110[UI-110]).
+| UI-09 | MINOR | Deprecated `getProcessorProperties`/`updateProcessorProperties` retained with a divergent return shape | fixed | The functions are gone.
+| UI-10 | INFO | Full cookie jar and Authorization header forwarded to a self-constructed localhost URL | partly fixed | Of the cookies only the login cookie is forwarded. The `Authorization` header still is, to the same NiFi (`ComponentConfigReader.java:357-400`).
+| UI-11 | INFO | Token expiry computed client-side from an unverified decoded payload | fixed | The badge uses only the result of the check, and the decoded content is marked as unverified.
+| UI-12 | INFO | Filter comments assert NiFi session auth as the trust boundary but the filter does not verify authentication | partly fixed | The comment says now that the filter does not check the login. What it says about permissions is wrong for three endpoints: xref:code-review-ui.adoc#_ui_147[UI-147].
+| UI-13 | INFO | `log` utility uses raw `console.*` (correctly eslint-disabled); no convention violations found (positive) | still true |
+| UI-14 | INFO | Deprecated processor-property helpers may still be test-referenced | obsolete | Settled by UI-09.
+|===
+
+== Java tests
+
+[cols="1,1,5,1,5"]
+|===
+| ID | Severity | August title | State | Today
+
+| TQJ-01 | MAJOR | "Tampered Token Tests" test the mock, not token validation | open | xref:test-quality-java.adoc#_tqj_102[TQJ-102]
+| TQJ-02 | MAJOR | Real cryptographic validation path is exercised with only one malformed-token case | open | xref:test-quality-java.adoc#_tqj_102[TQJ-102]
+| TQJ-03 | MAJOR | `shouldEnqueueSuccessfulPostRequest` is a fake test — sends GET, asserts only 200 | open | xref:test-quality-java.adoc#_tqj_112[TQJ-112]
+| TQJ-04 | MAJOR | "Should throw" test passes when nothing is thrown | open | xref:test-quality-java.adoc#_tqj_111[TQJ-111]
+| TQJ-05 | MINOR | Hedged either/or assertion accepts two contradictory outcomes | open | xref:test-quality-java.adoc#_tqj_112[TQJ-112]
+| TQJ-06 | MINOR | I18n test class never exercises internationalization; near-vacuous assertions | open | xref:test-quality-java.adoc#_tqj_111[TQJ-111]
+| TQJ-07 | MINOR | Generator-driven tests lack `@EnableGeneratorController` — failures not seed-reproducible | open | August counted six classes; it was ten then, and it is the same ten today: xref:test-quality-java.adoc#_tqj_113[TQJ-113].
+| TQJ-08 | MINOR | Hardcoded magic test data dominates the UI and handler tests | open | xref:test-quality-java.adoc#_tqj_113[TQJ-113]
+| TQJ-09 | MINOR | Silent test skip via `return` when reflection fails | open | Worse than described: the test has never tested anything: xref:test-quality-java.adoc#_tqj_111[TQJ-111].
+| TQJ-10 | MINOR | Tautological enum/constant tests | open | xref:test-quality-java.adoc#_tqj_118[TQJ-118]
+| TQJ-11 | MINOR | Gateway bearer-extraction negatives incomplete | open | xref:test-quality-java.adoc#_tqj_110[TQJ-110]
+| TQJ-12 | MINOR | Real-socket tests with retry/sleep and lenient rejection semantics (managed flakiness) | open | The loose check hides more than assumed (xref:test-quality-java.adoc#_tqj_101[TQJ-101]), and three random failures were traced to their cause, which is likely for others too (xref:test-quality-java.adoc#_tqj_115[TQJ-115]).
+| TQJ-13 | INFO | `nifi-cuioss-api` module has no test directory (acceptable) | was wrong | In part: the check of the token size has no test: xref:test-quality-java.adoc#_tqj_118[TQJ-118].
+| TQJ-14 | INFO | Convention compliance verified (positive) | was wrong | In part: the UI module has no test for its log messages: xref:test-quality-java.adoc#_tqj_106[TQJ-106]. The rest holds.
+| TQJ-15 | INFO | SSL/TLS path untested at unit level | was wrong | In part: `JettyServerManagerTest` used a real TLS connection already in August. The gap in the UI module exists: xref:test-quality-java.adoc#_tqj_105[TQJ-105].
+|===
+
+== JavaScript, browser and integration tests
+
+[cols="1,1,5,1,5"]
+|===
+| ID | Severity | August title | State | Today
+
+| TQF-01 | MAJOR | Expired-token rejection is never exercised with a genuinely signed token from the configured realm | open | xref:test-quality-js-e2e-integration.adoc#_tqf_104[TQF-104]
+| TQF-02 | MAJOR | No failure-mode test for Keycloak/JWKS-endpoint unavailability (fail-closed verification) | open | xref:test-quality-js-e2e-integration.adoc#_tqf_104[TQF-104]
+| TQF-03 | MINOR | Conditionally guarded accessibility steps pass vacuously when target elements are absent | open | Worse than described: the conditions are never true, so two tests check nothing: xref:test-quality-js-e2e-integration.adoc#_tqf_106[TQF-106].
+| TQF-04 | MINOR | Custom a11y checks swallow per-element errors and degrade to pass | open | xref:test-quality-js-e2e-integration.adoc#_tqf_106[TQF-106]
+| TQF-05 | MINOR | Duplicate-issuer-name test accepts either rejection or acceptance | open | xref:test-quality-js-e2e-integration.adoc#_tqf_105[TQF-105]
+| TQF-06 | MINOR | Jest async settling via real `setTimeout` sleeps instead of fake timers / awaited promises | open | 142 waits instead of "about 20"; in August there were already 140: xref:test-quality-js-e2e-integration.adoc#_tqf_119[TQF-119].
+| TQF-07 | MINOR | Hardcoded pacing sleeps (250-500 ms) in navigation/retry helpers | open | Harmless: they only slow down repeated attempts.
+| TQF-08 | MINOR | Raw `console.*` in accessibility helper while the rest of the E2E suite uses testLogger | open | Unchanged. The messages about skipped and failed checks are therefore missing in the stored log of a test, and these checks count as passed: xref:test-quality-js-e2e-integration.adoc#_tqf_106[TQF-106].
+| TQF-09 | INFO | Coverage thresholds are genuinely enforced; no exclusion gaming found (positive) | was wrong | In part: `chip-input.js` has no test file of its own (xref:test-quality-js-e2e-integration.adoc#_tqf_124[TQF-124]), and the limits apply only to the sum of all modules, except for `app.js` (xref:test-quality-js-e2e-integration.adoc#_tqf_120[TQF-120]).
+| TQF-10 | INFO | Attack-database parameterized tests include explicit anti-vacuous guards (exemplary, positive) | was wrong | The praised safeguards can never act, because the attacks do not reach the gateway: xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102].
+| TQF-11 | INFO | Auth negative-path coverage is otherwise strong at the integration layer (positive) | was wrong | In part: the token "with a wrong signature" is refused because its issuer is unknown: xref:test-quality-js-e2e-integration.adoc#_tqf_103[TQF-103].
+| TQF-12 | INFO | No skipped tests, no test-runner retries, fail-loud unavailability handling across all three suites (positive) | was wrong | In part: the tests of the endpoint tester pass while the gateway is down: xref:test-quality-js-e2e-integration.adoc#_tqf_101[TQF-101]. The rest holds.
+| TQF-13 | INFO | X-Forwarded-For test asserts only chain acceptance, not resolved client IP — documented limitation | open | Unchanged and explained in the test. The case that matters for security is missing: xref:test-quality-js-e2e-integration.adoc#_tqf_116[TQF-116].
+| TQF-14 | INFO | Jest suite mocks only true boundaries and asserts real behavior — not mock theater (positive) | was wrong | In part: eight of twelve files replace the module `utils.js`, which contains the escaping: xref:test-quality-js-e2e-integration.adoc#_tqf_109[TQF-109].
+| TQF-15 | INFO | WCAG tests are substantive: real axe-core scans with hard failure (positive) | was wrong | The scan is real, but it runs five of 63 WCAG rules on a nearly empty page: xref:test-quality-js-e2e-integration.adoc#_tqf_106[TQF-106].
+| TQF-16 | INFO | E2E suite has real negative security scenarios with live Keycloak tokens (positive) | was wrong | In part: the token "with an invalid signature" is refused because its issuer is unknown, as in the integration tests (xref:test-quality-js-e2e-integration.adoc#_tqf_103[TQF-103]), and the security headers are read from a "not found" page (xref:test-quality-js-e2e-integration.adoc#_tqf_121[TQF-121]).
+| TQF-17 | INFO | `ignoreExceptionsInstanceOf(Throwable.class)` inside awaitility poll — broad but bounded | open | Unchanged. `NiFiProcessorMetricsIT` does the same and also ignores the timeout: xref:test-quality-js-e2e-integration.adoc#_tqf_115[TQF-115].
+|===
+
+== Documentation
+
+[cols="1,1,5,1,5"]
+|===
+| ID | Severity | August title | State | Today
+
+| DOC-01 | MAJOR | Configuration reference claims user routes support prefix matching; they do not | fixed |
+| DOC-02 | MAJOR | JSON `/metrics` gatewayEvents keys documented as UPPER-CASE; code lowercases them | fixed | The UI still expects capital letters: xref:code-review-ui.adoc#_ui_131[UI-131].
+| DOC-03 | MAJOR | Doc claims `jwt.error.reason` is set on success FlowFiles for missing-but-not-required tokens; code deliberately does not set it | fixed |
+| DOC-08 | MAJOR | The `jwt.error.code` taxonomy (AUTH-001, -002, -003, -005, -006, -007, -008, -010) is completely undocumented | open | xref:documentation-review.adoc#_doc_116[DOC-116]
+| DOC-04 | MINOR | `scopes` claim listed as excluded from `jwt.content.*`; code deliberately preserves it | fixed |
+| DOC-05 | MINOR | FlowFile attribute table says only the Authorization header is excluded; code excludes 8 sensitive headers | fixed |
+| DOC-06 | MINOR | Utils listing claims 12 files including nonexistent `processor-setup-helper.js` | partly fixed | Corrected in the README, still wrong in a guide: xref:documentation-review.adoc#_doc_122[DOC-122].
+| DOC-07 | MINOR | NiFi version inconsistency: docs/badge say 2.10.0, Maven builds against 2.11.0 | fixed |
+| DOC-09 | MINOR | Undocumented `jwksUri` alias for the issuer JWKS URL key | fixed |
+| DOC-10 | MINOR | Reload Behavior section covers only the Controller Service, not the gateway's static-file route loading | fixed |
+| DOC-12 | MINOR | Internal xref `+<<Step 2>>+` does not resolve | fixed |
+| DOC-16 | MINOR | `schema` Javadoc says file path only; inline JSON schemas are supported | open | xref:documentation-review.adoc#_doc_129[DOC-129]
+| DOC-17 | MINOR | `@WritesAttributes` annotation is incomplete vs actual attributes written | open | xref:documentation-review.adoc#_doc_128[DOC-128]
+| DOC-18 | MINOR | Gateway processor has no `@WritesAttributes` / `@DynamicProperty` annotations | open | xref:documentation-review.adoc#_doc_128[DOC-128]
+| DOC-19 | MINOR | Interface omits the `IllegalStateException` thrown when the service is not enabled | open | xref:documentation-review.adoc#_doc_127[DOC-127]
+| DOC-11 | INFO | Structured log-record identifiers have no documentation page | open | xref:documentation-review.adoc#_doc_116[DOC-116]
+| DOC-13 | INFO | Documentation index duplicated in root README and doc/README | open | xref:documentation-review.adoc#_doc_126[DOC-126]
+| DOC-14 | INFO | "Reserved names" rule describes only response-level keys, not entry-level reserved keys | open | Rewritten, and now wrong in another way: xref:documentation-review.adoc#_doc_108[DOC-108].
+| DOC-15 | INFO | Guide's "on successful validation" attribute table includes failure-only attributes | fixed |
+| DOC-20 | INFO | `JwtConstants` class Javadoc describes constants that don't exist | open | xref:documentation-review.adoc#_doc_133[DOC-133]
+| DOC-21 | INFO | `JwtAttributes` declares attribute constants that are never written by any code | open | xref:code-review-jwt-core.adoc#_core_120[CORE-120]
+| DOC-22 | INFO | CLAUDE.md module/NAR-layering claims verified correct (positive) | still true | One exception, `AGENTS.md:8`: xref:documentation-review.adoc#_doc_123[DOC-123].
+| DOC-23 | INFO | Canonical build entrypoint `.plan/execute-script.py` not present in the checkout | open | xref:documentation-review.adoc#_doc_123[DOC-123]
+|===
+
+== Second review
+
+A second reviewer, who did not know the first review, checked all 119 rows against the code, and for the gateway and the tests also against the complete difference between the two commits.
+107 rows were right.
+Two states were wrong and are corrected (CORE-12, GW-26), and ten texts were corrected or completed.

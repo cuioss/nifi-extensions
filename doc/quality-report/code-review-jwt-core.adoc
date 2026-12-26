@@ -1,0 +1,473 @@
+= Code Review: JWT Core Modules
+:toc: left
+:toclevels: 2
+
+Scope: the production code of `nifi-cuioss-api`, `nifi-cuioss-common` and `nifi-cuioss-processors`, reviewed at commit `35bcb05`.
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+Signature, expiry, issuer and algorithm checks are done by the library `token-sheriff-validation` 0.9.10.
+Where a finding depends on library behavior, the sources of exactly that version were read.
+
+Short names used below: *ICP* is `IssuerConfigurationParser`, *CS* is `StandardJwtIssuerConfigService`, both in `nifi-cuioss-common/src/main/java/de/cuioss/nifi/jwt/config/`.
+*MIA* is `MultiIssuerJWTTokenAuthenticator` in `nifi-cuioss-processors/src/main/java/de/cuioss/nifi/processors/auth/`.
+
+== Verdict
+
+No way was found to get an unvalidated token accepted.
+Signature, expiry and issuer are always checked, the `none` and HMAC algorithms are refused, an empty issuer list prevents the service from starting, and no error path lets an invalid token through.
+
+The weaknesses are around that core: what happens when the identity provider is briefly unavailable or changes its key, a configuration file that can keep NiFi from starting, settings that look active and are not, a validated FlowFile that can carry roles nobody validated, and log lines an unauthenticated client can forge.
+
+== Major findings
+
+[[_core_101]]
+=== CORE-101 — The example configuration says its security settings are read, but the global ones have no effect
+
+* Severity: MAJOR | Category: security, hidden trap | Evidence: executed (algorithms, token size), source (the other four keys)
+* Location: `nifi-cuioss-processors/src/main/resources/cui-nifi-extensions-example.yml:3-6`, `:15-35`
+
+The file states "THIS FILE IS THE COMPLETE CONSUMED CONFIGURATION SURFACE. Every key below is actually read".
+That is wrong for all six global keys: allowed algorithms, maximum token size, HTTPS for JWKS, private network addresses, refresh interval and connection timeout.
+`ConfigurationManager` loads them into its static properties, and nothing uses them from there.
+The only two production readers of these properties, `RestApiGatewayProcessor:257` and `GatewayProxyServlet:953`, keep only keys that start with `restapi.`.
+The effective values come from the controller service properties in the NiFi UI.
+
+Test with the real service and a file that allows only ES512 and tokens of at most 10 bytes: the service took its issuer from this file and accepted a token signed with RS256 and 718 characters long.
+With the same algorithm list as a property of the service, it refused the token.
+
+The next sentence is wrong as well: "Any key that does NOT appear here is NOT read".
+The gateway reads its `restapi.*` routes from this very file.
+
+*Consequence:* an operator who restricts `jwt.validation.allowed.algorithms` in this file believes the restriction is active, while the defaults apply.
+There is no warning.
+`doc/reference/configuration.adoc:544` and `:586` describe the real behavior, so the two sources contradict each other.
+
+*Why the tests do not catch it:* `ExampleConfigurationYamlTest` checks that every key is a declared constant, not that anybody reads it.
+
+*Recommendation:* either read these keys (UI value first, file second) or remove them from the example.
+In both cases log a WARN for every unknown or ignored `jwt.validation.*` key.
+
+[[_core_102]]
+=== CORE-102 — If the identity provider is unavailable for more than about 15 seconds when the service starts, its tokens are rejected for a full refresh interval
+
+* Severity: MAJOR | Category: availability | Evidence: executed
+* Location: ICP `:234-245`, `:565-586`; CS `:82-89`
+
+When the service is enabled, the library tries to download the JWKS five times, with pauses of 1, 2, 4 and 8 seconds.
+If all five attempts fail, the next one follows only after `refreshIntervalSeconds` (`HttpJwksLoader:1309-1313`).
+This project sets 3600 seconds by default; the library's own default is 600.
+The library has an option for exactly this case, `initialLoadRetry(true)`, which keeps trying with pauses of up to 30 seconds.
+It is not used.
+
+Measured with the settings of this project: the five attempts were over after 15.9 seconds.
+From then on the identity provider was healthy, but in the next 25 seconds the library sent no further request and rejected every valid token.
+With `initialLoadRetry(true)` the first token, sent 5 seconds after the recovery, was accepted.
+If the provider does not answer at all instead of refusing the connection, every attempt takes 3 seconds longer, about 30 seconds in total.
+
+*Consequence:* the service is enabled, or NiFi restarts, while Keycloak is being updated or the network is not up yet.
+All tokens of this issuer are then rejected for up to one hour, even if Keycloak is healthy again after a minute.
+Only disabling and enabling the controller service helps.
+
+The JWT processor sends FlowFiles with *valid* tokens to `authentication-failed` during this time.
+A flow cannot tell them from forged ones: an issuer whose keys are missing and an unknown issuer lead to the same text ("No healthy issuer configuration found for issuer") and the same code `AUTH-007` (MIA `:271-273`).
+If the flow deletes such FlowFiles, the data is lost.
+The guide names only rejected tokens for this relationship (`doc/guides/MultiIssuerJWTTokenAuthenticatorGuide.adoc:76-77`).
+
+The code comments describe the opposite: ICP `:441-442` and `:467-468` speak of deferring to the loader because "the IdP may simply not be up yet".
+
+*Recommendation:* set `initialLoadRetry(true)`.
+This does not help if the first download stops half-way, because the next attempt starts only after that download has ended (`HttpJwksLoader:539`); see xref:security-review.adoc#_sec_114[SEC-114].
+In the JWT processor, leave the FlowFile in the queue while the keys are missing, as it already does when the service is disabled (MIA `:163-170`).
+`TokenValidator.getIssuerStatuses()` tells the two cases apart.
+
+[[_core_103]]
+=== CORE-103 — A FlowFile on `success` can carry roles that are not from the token
+
+* Severity: MAJOR | Category: security | Evidence: executed
+* Location: `nifi-cuioss-common/src/main/java/de/cuioss/nifi/jwt/util/TokenClaimMapper.java:84-102`; MIA `:173-200`, `:227-237`
+
+The processor writes `jwt.roles`, `jwt.groups` and `jwt.scopes` only when the token has such values, and `jwt.authorized` only when roles or scopes are required.
+It never removes attributes that were already on the FlowFile.
+If the token has no roles and the incoming FlowFile has `jwt.roles=admin`, the outgoing FlowFile on `success` has a genuine `jwt.subject` next to a foreign `jwt.roles=admin`.
+The same happened in the test run with `jwt.scopes`, `jwt.authorized=true`, `jwt.error.code` and `jwt.content.email`.
+
+With `Require Valid Token=false` and no token, all incoming `jwt.*` attributes stay, including `jwt.subject`.
+
+*Consequence:* a flow that decides on `jwt.roles` after this processor can be deceived by whoever controls the attributes before it.
+With `ListenHTTP` in front, this is every client that may send to it.
+`ListenHTTP` also accepts NiFi's own FlowFile packages, and it takes over all attributes in such a package without any setting (NiFi 2.13.0, `ListenHTTPServlet:348`, `:453-465`).
+A broad expression in its property "HTTP Headers for Attributes" is a second way.
+`RestApiGatewayProcessor` itself is not affected, because it creates new FlowFiles.
+
+The guide describes `jwt.roles` as "Comma-separated roles from the token" (`doc/guides/MultiIssuerJWTTokenAuthenticatorGuide.adoc:171-172`).
+It mentions preserved attributes for the case without a token (`:187`) and for `jwt.error.*` (`:191`), but not for roles, groups, scopes and `jwt.authorized`.
+
+*Recommendation:* remove all incoming `jwt.*` attributes except the configured token attribute before writing new ones, on every path.
+
+[[_core_104]]
+=== CORE-104 — A missing or misspelled `audience` switches the audience check off without any message
+
+* Severity: MAJOR | Category: security, hidden trap | Evidence: executed
+* Location: ICP `:217-222`; CS `:169-181`; `doc/reference/configuration.adoc:600-619`
+
+The library itself refuses an issuer without an audience (`IssuerConfig:1024-1031`).
+Without an `audience` value the parser switches this protection off with `audienceValidationDisabled(true)` and logs nothing.
+Unknown issuer keys are not reported either: the service accepts every dynamic property name.
+`Audience`, `aud`, `audiences`, `expected-audience` and `audience` with a space at the end were all accepted without a message, and none of them has an effect.
+A typo such as `issuer.keycloak.audiance` therefore leaves the operator with a configuration that looks strict and accepts tokens issued for any other application of the same identity provider.
+Only a configured `client-id` limits this, because the library then refuses tokens that were issued to another client.
+
+The project's own Kubernetes example has neither of the two settings.
+The guide calls the audience "Optional" (`doc/guides/MultiIssuerJWTTokenAuthenticatorGuide.adoc:53-61`).
+Neither of them mentions the consequence.
+
+This also decides whether an ID token is accepted in place of an access token; see xref:security-review.adoc#_sec_118[SEC-118].
+
+*Recommendation:* make `audience` mandatory and offer an explicit opt-out.
+A WARN alone would not be enough, because the value can also get lost when several sources are mixed (xref:security-review.adoc#_sec_103[SEC-103], xref:security-review.adoc#_sec_117[SEC-117]).
+Log a WARN for every unknown issuer key.
+Add the audience to the Kubernetes example.
+
+[[_core_105]]
+=== CORE-105 — Anyone who can send a token can write forged lines into the NiFi log
+
+* Severity: MAJOR | Category: security (CWE-117) | Evidence: executed
+* Location: MIA `:250-252`; `nifi-cuioss-rest-processors/.../handler/GatewayRequestHandler.java:476`
+
+Some error messages of the library contain values from the token as they are: the issuer (`IssuerConfigCache:313-317`), the algorithm (`TokenHeaderValidator:174`), the type (`:215`) and the key ID (`TokenSignatureValidator:141-144`).
+Both processors log these messages without escaping.
+A token does not need a valid signature for this, because the issuer is looked up first.
+
+*Consequence:* a token whose `iss` claim contains a line break followed by an invented log entry produces that entry as a separate line in `nifi-app.log`.
+An attacker can hide traces or fake successful logins in the log that serves as the audit trail of the gateway.
+In the JWT processor, the same text also ends up in the attribute `jwt.error.reason`.
+The message about a missing role contains the subject of the token as it is (MIA `:185-187`), but there the token has a valid signature.
+
+The project knows this risk: ICP has `sanitizeLogValue` and the UI has `LogSanitizer`.
+Both processors do not use them for these messages.
+The two also do different things: the first replaces only line breaks and tabs, the second all control characters.
+The same fault exists in the text of a schema violation (xref:code-review-rest-gateway.adoc#_gw_135[GW-135]).
+The library itself logs the unescaped issuer as well (`IssuerConfigCache:313`); that part has to be reported upstream.
+It also affects the token check of the UI, which uses the same library (source).
+
+*Recommendation:* use one function for every library message, including `jwt.error.reason`.
+The library brings one that is public, escapes control characters and limits the length: `ErrorTextSanitizer.sanitize`.
+
+[[_core_106]]
+=== CORE-106 — After a key change at the identity provider, new tokens are rejected until the next periodic refresh, and old keys never expire while refreshes fail
+
+* Severity: MAJOR | Category: availability, security | Evidence: executed (unknown key), source (withdrawn key)
+* Location: ICP `:234-245`, `:565-586`; `README.adoc:23`
+
+An unknown key ID does not trigger a new download, because the option `unknownKidRefreshWindow` is not set (`HttpJwksLoader:849-853`).
+With a provider that signs with a new key at once, as Keycloak does, valid tokens are rejected for up to one hour.
+The effect is the same as in CORE-102, but no outage is needed: changing the key is a routine step.
+In the test run, tokens with the new key were still rejected 12 seconds after its publication, and no request had been sent; with the option they were accepted after 4 seconds.
+
+In the other direction, `maxStaleness` is not set (`HttpJwksLoader:1786-1787`).
+If the JWKS address stops answering, the last known keys stay valid without limit, including a key the provider has withdrawn because it was stolen.
+Even in normal operation a withdrawn key is accepted until the next refresh and for another 5 minutes (`HttpJwksLoaderConfig:70`), so for up to 65 minutes with the defaults.
+
+A key file (`jwks-file`) is read only once, when the service is enabled (`JWKSKeyLoader:214-222`).
+The refresh interval has no effect on it, and no document says so: whoever removes a stolen key from the file has to disable and enable the service.
+
+`README.adoc:23` advertises "automatic JWKS key rotation"; the other documents correctly speak of a periodic refresh.
+
+*Recommendation:* set both options: `unknownKidRefreshWindow` to about one minute, and `maxStaleness` to a multiple of the refresh interval, at least one day.
+Mention the values in the reference.
+The first option limits how often the library asks; it does not guarantee when a new key is known, because a client that sends invented key IDs can use up the limit.
+Neither option helps if a download hangs; see xref:security-review.adoc#_sec_114[SEC-114].
+
+[[_core_108]]
+=== CORE-108 — A YAML file with an unexpected shape can keep NiFi from starting
+
+* Severity: MAJOR | Category: availability, robustness | Evidence: executed (exception), source (effect in NiFi)
+* Location: `nifi-cuioss-common/.../config/ConfigurationManager.java:217`, `:246-251`, `:261-263`; `nifi-cuioss-rest-processors/.../RestApiGatewayProcessor.java:192-196`, `:240-252`
+
+`loadYamlFile` assumes that the root is a map with text keys.
+A file whose root is a list or a plain text, a numeric key such as `issuer: { 1: {...} }`, or one of the keys `yes`, `no` and `on`, which YAML reads as a boolean, causes a `ClassCastException`.
+The handler catches only three other exception types.
+Syntax errors and empty files are handled.
+Such a key is easily written: the reference offers numeric names (`doc/reference/configuration.adoc:55`) and uses them in its examples for the properties format (`:552-560`), and `no` is also the country code of Norway.
+
+*Consequence:* the controller service cannot be enabled, and the message does not name the file.
+If the flow contains a `RestApiGatewayProcessor`, NiFi itself does not start any more.
+While NiFi loads the flow, it asks the processor for its relationships, `getRelationships` reads the file, and nobody on the way catches the exception.
+NiFi then ends the process (NiFi 2.13.0, `JettyServer:966`, `:1087-1089`), and all other flows are down as well until the file is repaired.
+No NiFi was started for this check; the second part follows from its sources.
+
+Another shape is not reported at all.
+A list of issuers is read under `issuers` and under `jwt.validation.issuers`.
+Under `jwt.validation.issuer`, without the `s`, the list is stored as one text, no issuer is created, and there is no message.
+
+*Recommendation:* check the root type, convert keys with `String.valueOf`, and report the file name.
+In addition, `getRelationships` must never throw: a file that cannot be read has to be handled and logged where the gateway reads it.
+
+== Minor findings
+
+[[_core_107]]
+=== CORE-107 — `Require HTTPS for JWKS URLs = false` cannot work
+
+* Severity: MINOR | Category: correctness, documentation | Evidence: executed
+* Location: ICP `:234-245`, `:454-460`; `doc/reference/configuration.adoc:42-45`
+
+With the setting switched off, the parser lets an `http://` address pass, but it never tells the HTTP library to allow it.
+The library then refuses to build the client, and the issuer is dropped with "JWT-203: Error creating issuer configuration".
+The message line names neither the issuer nor the reason; the reason stands only in the stack trace below it.
+With HTTPS required, JWT-206 names the issuer, the address and the reason in one line.
+This is safe, but the documented development mode ("Disable only for development") does not exist.
+
+The comment in `IssuerConfigurationParserTest:665-668` and `:683-685` says that the loader offers no such option.
+Since then it does: `HttpJwksLoaderConfig:541`, `allowInsecureHttp`.
+The test `shouldAllowHttpJwksUrlWhenHttpsNotRequired` hides the gap, because it uses an `https://` address.
+A second test, `shouldRejectHttpJwksUrlEvenWhenHttpsNotRequired` (`:680-696`), expects the refusal and has to change together with the code.
+
+*Recommendation:* pass the setting on to the library, or remove it.
+
+[[_core_109]]
+=== CORE-109 — An issuer stays active unless `enabled` is exactly `false`
+
+* Severity: MINOR | Category: security (fails open) | Evidence: executed
+* Location: ICP `:187-191`
+
+The value is compared without trimming, and everything else means "enabled".
+`0`, `disabled` and `" false "` leave the issuer trusted everywhere.
+`no` and `off` do so in the NiFi UI, in the properties file and in environment variables.
+Only in the YAML file, without quotes, do they switch the issuer off, because YAML reads them as a boolean.
+NiFi properties and the properties file keep spaces at the end, so a copied value is enough.
+
+*Recommendation:* trim the value, accept only `true` and `false`, and drop the issuer with an ERROR for anything else.
+
+[[_core_110]]
+=== CORE-110 — A list that contains only separators switches the restriction off
+
+* Severity: MINOR | Category: hidden trap (fails open) | Evidence: executed (algorithms, roles), source (scopes)
+* Location: ICP `:424-435`; CS `:100-108`; `nifi-cuioss-common/.../jwt/util/AuthorizationRequirements.java:134-142`
+
+`Allowed Algorithms`, `Required Roles` and `Required Scopes` accept every text that is not empty.
+A value such as `,` contains no entry and then counts as "not set": all ten algorithms are allowed, or no role is checked.
+This is most likely to happen when the value comes from a parameter that is only partly filled in.
+
+Wrong names in `Allowed Algorithms` do not open anything, because enabling the service then fails.
+Each attempt leaves something behind, though; see xref:security-review.adoc#_sec_121[SEC-121].
+For `RS265` the message names the cause ("Unsupported algorithm").
+For `none` and `HS256` the cause stands only in a stack trace in the log, below the general message JWT-203.
+Enabling the service then fails with "At least one issuer configuration must be provided", which points in the wrong direction.
+
+*Recommendation:* reject a list without entries, and check the names of the algorithms in the property descriptor.
+
+[[_core_111]]
+=== CORE-111 — Two entries with the same issuer silently overwrite each other
+
+* Severity: MINOR | Category: ambiguity | Evidence: executed
+* Location: ICP `:88`, `:154-182`
+
+Nothing checks whether two configured issuers have the same `issuer` value.
+The library keeps the last one for every check (`TokenValidator:295-333`), and the order comes from a `HashMap`.
+If one entry has an audience and the other has none, their names decide whether the audience is checked.
+In a test with the names `internal` and `partner`, the entry `partner` counted.
+When it had no audience, a token for a foreign recipient was accepted.
+
+*Recommendation:* reject duplicates when the service is enabled.
+
+[[_core_112]]
+=== CORE-112 — `Required Roles` is skipped for a FlowFile without a token when no token is required
+
+* Severity: MINOR | Category: security, ambiguity | Evidence: executed
+* Location: MIA `:227-237`
+
+With `Require Valid Token=false` and `Required Roles=ADMIN`, a token without the role goes to `authentication-failed`, and a FlowFile without any token goes to `success`.
+Leaving the token out is therefore the easier way through.
+The property description mentions the routing, but not this combination.
+
+*Recommendation:* report the combination as invalid, or log a WARN when the processor starts.
+
+[[_core_113]]
+=== CORE-113 — `JWKS Connection Timeout` has no effect above 3 seconds, and its default is 10
+
+* Severity: MINOR | Category: documentation, hidden trap | Evidence: executed
+* Location: ICP `:577-585`; `doc/reference/configuration.adoc:27-30`
+
+The library gives up if the response headers have not arrived within its read timeout.
+Opening the connection counts towards that time, the body of the answer does not (see xref:security-review.adoc#_sec_114[SEC-114]).
+The project does not set the read timeout, so the library default of 3 seconds applies (`HttpJwksLoaderConfig:89`, `:525`).
+In the test, the attempt to reach an address that does not answer ended after 3 seconds with 10 as the value.
+An answer that began only after 5 seconds was cut off after 3 seconds, with 10 and with 60 as the value.
+
+The reference says "Seconds before a JWKS endpoint request times out".
+Neither part of this is right: above 3 seconds the value changes nothing, and a request whose body never ends does not time out.
+An operator with a slow identity provider raises the property and sees no difference.
+
+*Recommendation:* set the read timeout from the same value.
+This alone does not limit the body, so limit the complete download as well.
+
+[[_core_114]]
+=== CORE-114 — Three separate implementations decide what a private address is, and they differ
+
+* Severity: MINOR | Category: duplication, security | Evidence: executed (comparison with 19 addresses), source (check at every download)
+* Location: ICP `:523-563`; `nifi-cuioss-ui/.../servlets/JwksValidationServlet.java:334-354`; library `EgressPolicy:166-210`
+
+[cols="3,1,1,1", options="header"]
+|===
+|Range |Service (ICP) |UI |Library
+
+|Multicast |no |yes |yes
+|`198.18.0.0/15` |no |yes |no
+|`0.0.0.0/8` except `0.0.0.0` |no |no |yes
+|`255.255.255.255` |no |no |yes
+|===
+
+The other usual private ranges are refused by all three.
+IPv6 addresses that contain a private IPv4 address (`64:ff9b::/96` and `2002::/16`) are allowed by all three; this matters only in networks that translate (NAT64) or tunnel (6to4) such addresses.
+
+The library repeats the check at every download.
+Of the ranges in the table, only `198.18.0.0/15`, which is reserved for network tests, therefore gets through at runtime, except when private addresses are allowed (<<_core_122,CORE-122>>).
+The visible effect is confusion: the UI rejects an address the service accepts, or the service accepts an address the loader refuses later.
+
+The comment in ICP `:444-448` still calls DNS rebinding an "accepted risk" of a check that runs only once.
+The library now checks again before each download, which narrows the gap without closing it completely.
+
+*Recommendation:* use one check in all three places, best the library's `EgressPolicy`, and have `198.18.0.0/15` added there first.
+Otherwise the UI loses this range.
+
+[[_core_115]]
+=== CORE-115 — The processors do not declare whether they need input
+
+* Severity: MINOR | Category: correctness | Evidence: source
+* Location: MIA `:73-89`; `nifi-cuioss-rest-processors/.../RestApiGatewayProcessor.java:79-86`
+
+Neither class has `@InputRequirement`.
+A `MultiIssuerJWTTokenAuthenticator` without an incoming connection is considered valid; NiFi then calls it continuously (NiFi 2.13.0, `ConnectableTask:148-164`), and it returns at once without yielding, which keeps a thread busy.
+
+For the gateway, an incoming connection added by mistake is worse.
+NiFi calls a processor with an incoming connection only while something waits in it.
+The port still accepts requests, but nothing empties the internal queue: clients get 202 until it holds 50 requests, then 503, and the 50 accepted requests are lost at the next stop.
+NiFi shows the processor as valid and running.
+
+*Recommendation:* `INPUT_REQUIRED` for the authenticator and `INPUT_FORBIDDEN` for the gateway.
+
+[[_core_116]]
+=== CORE-116 — The raw token stays on the FlowFile after validation
+
+* Severity: MINOR | Category: security (data protection) | Evidence: source
+* Location: MIA `:173-200`
+
+The attribute with the token is neither removed nor masked on `success` or `authentication-failed`.
+It is stored in the FlowFile repository and in provenance, where every user with access to provenance data can copy a token that is still valid.
+The guide does not mention this.
+
+*Recommendation:* add a property that removes the token after validation, enabled by default, and describe it in the guide.
+
+[[_core_117]]
+=== CORE-117 — Roles that contain a comma cannot be told apart
+
+* Severity: MINOR | Category: ambiguity | Evidence: executed
+* Location: `TokenClaimMapper.java:87`, `:93`, `:100`
+
+Lists are joined with a comma and without escaping.
+A role named `reader,admin` and the two roles `reader` and `admin` result in the same attribute.
+The check inside the processor uses the original list and is correct; a decision in the flow based on `jwt.roles` is not.
+
+*Recommendation:* document the limit, or write the original JSON array in an additional attribute.
+
+[[_core_118]]
+=== CORE-118 — Names from environment variables cannot contain an underscore
+
+* Severity: MINOR | Category: hidden trap | Evidence: executed
+* Location: `ConfigurationManager.java:347-356`
+
+`JWT_ISSUER_MY_IDP_ISSUER` is read as issuer `my` with the property `idp-issuer`.
+The property is unknown, the issuer is incomplete and is skipped.
+The log says that issuer `my` has no issuer configured, which points in the wrong direction.
+If the issuer itself is defined in the file or in NiFi and only its audience comes from a variable, the effect is worse: the issuer stays active, and its audience is not checked (xref:security-review.adoc#_sec_117[SEC-117]).
+Capital letters have the same effect, because names from variables are always lower case.
+`doc/reference/configuration.adoc` does not mention the restriction.
+
+*Recommendation:* match the known property suffixes from the end of the variable name.
+
+[[_core_122]]
+=== CORE-122 — When private addresses are allowed, a private host is exempt from every address check, although comments and log say otherwise
+
+* Severity: MINOR | Category: security, misleading comments | Evidence: executed (which hosts are exempt), source (effect)
+* Location: ICP `:247-301`; `nifi-cuioss-common/.../jwt/JwtLogMessages.java:192-198`; `doc/reference/configuration.adoc:49`
+
+With `Allow Private Network Addresses for JWKS`, the parser looks up the host once, when the service is enabled.
+If the host has a private or loopback address, or cannot be resolved, the parser puts it on the allow-list of the library (ICP `:280-300`).
+For a host on this list, the library returns before it looks at any address (`EgressPolicy:148-150`).
+A host with a public address is not affected.
+
+Three texts say something else:
+
+* The Javadoc of the method says that for a private host "loopback stays blocked", and that a host that later resolves to loopback "stays blocked by the loader".
+* The warning JWT-116 says that "the address check is deferred to the JWKS loader".
+* The Javadoc and the reference call this order "narrowest grant first".
+
+*Consequence:* the setting covers more than an operator expects.
+If the name of such a host later points to `127.0.0.1` or to the metadata address of a cloud provider, the library connects there.
+This requires the explicit setting and influence on the name resolution, and the download still needs a certificate that is valid for the name, so the effect is limited.
+
+*Recommendation:* say in all three places that an allowed host is exempt from every address check.
+Checking against the address category found at the start would be better still.
+
+== Observations
+
+[[_core_120]]
+=== CORE-120 — Code that nobody uses
+
+* Severity: INFO | Category: maintainability | Evidence: source
+
+* `ConfigurationManager.checkAndReloadConfiguration` (`:156-170`) with its two log messages is implemented and tested, but never called. The reference says so openly (`configuration.adoc:584`).
+* Two of the three fields of `JwtAuthenticationConfig`, `allowedAlgorithms` and `requireHttpsForJwks`, are read by nobody. A second parser fills them (CS `:270-284`), so a change to the first one can be forgotten here.
+* Eight attribute names in the public class `JwtAttributes` are never written: `jwt.extractedAt`, `jwt.authorization.passed`, `jwt.authorization.bypassed`, `jwt.config.refreshed`, the prefixes `jwt.roles.`, `jwt.groups.`, `jwt.scopes.`, and the constant for `jwt.token`. For users of the API they look like a promise.
+* Twelve of the fifteen constants in `JwtTranslationKeys` are unused.
+* `AuthMode.toValue`, `JsonSchemaValidator.hasSchema`, `GatewaySecurityEvents.getCount`, `RouteConfiguration.toAuthorizationRequirements`, `AuthorizationRequirements.getPropertyDescriptors` and `NiFiI18nResolver.createResolver` are called only by tests.
+
+[[_core_121]]
+=== CORE-121 — An unexpected `IllegalStateException` would be retried forever
+
+* Severity: INFO | Category: robustness | Evidence: source
+* Location: MIA `:163-170`
+
+The handler assumes that this exception always means "service not enabled" and puts the FlowFile back.
+With the current library no token content can cause it: missing claims raise a `TokenValidationException`, and roles, groups and scopes always arrive as lists.
+A later library version could turn a single FlowFile into an endless loop that blocks the queue.
+The same holds for every other unexpected `RuntimeException`, because NiFi itself then rolls back and tries again (`AbstractProcessor.onTrigger`), so a narrower handler alone does not solve it.
+
+== Verified and correct
+
+* An empty issuer list, or one in which all issuers are disabled, prevents the service from starting (`TokenValidator:241-256`).
+* `none` and HMAC algorithms are refused, a key embedded in the token is refused, and a key ID is mandatory.
+* The size limit is measured in bytes and applies before the token is parsed (MIA `:204-223`).
+* All required roles and all required scopes must be present, not just one of them (`AuthorizationValidator:73-111`).
+* A valid token without the required role goes to `authentication-failed` with `jwt.authorized=false`.
+* A claim with the value `null` is left out by the library and does not disturb processing.
+* The error text contains claim and configuration values, but never the token itself.
+* The order "properties file before YAML file" is as documented, and so is "UI before file" for single values. The choice of the key source is an exception; see xref:security-review.adoc#_sec_117[SEC-117].
+
+== Second review
+
+A second reviewer, who did not know the first review, tried to disprove every finding, the verdict and the list of correct points, and ran new tests with the real parser, the real library and the real gateway processor.
+The text above is the corrected version.
+
+[cols="3,1"]
+|===
+| Result | Findings
+
+| Confirmed as written | 10
+| Confirmed, text corrected | 9
+| Severity raised from MINOR to MAJOR | 2
+| Refuted and removed | 1
+|===
+
+The most important corrections:
+
+* CORE-108: the effect was described much too small. The first version only spoke of a failed validation, but NiFi itself does not start any more.
+* CORE-106 has the same effect as CORE-102 and now has the same severity.
+* CORE-119 said that a failed start leaves half of the state behind. That is wrong: NiFi calls `onDisabled()` after a failed start, which clears all fields of the service, and refuses calls to a service that is not enabled. The number is not used again. Only downloads that the library has already started go on; see xref:security-review.adoc#_sec_121[SEC-121].
+* CORE-113: the first version said that the property limits the connection. Above 3 seconds it does not even do that.
+* CORE-109: unquoted `no` and `off` in the YAML file do switch an issuer off.
+
+The security review that followed tested the same code once more, without knowing this report.
+It confirmed all findings that it touched, and added details to CORE-104 to CORE-106, CORE-110 to CORE-113 and CORE-118.
+
+No real NiFi was started, so the effect of CORE-108 on NiFi follows from the sources only.
