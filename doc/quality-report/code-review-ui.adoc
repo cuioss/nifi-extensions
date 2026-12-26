@@ -1,0 +1,1014 @@
+= Code Review: Configuration UI
+:toc: left
+:toclevels: 2
+
+Scope: `nifi-cuioss-ui`, that is the servlets under `src/main/java` and the browser part under `src/main/webapp`, reviewed at commit `35bcb05`.
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+Short names used below:
+
+* JavaScript files without a path are in `nifi-cuioss-ui/src/main/webapp/js/`.
+* *GPS* is `GatewayProxyServlet`, *JWKS* is `JwksValidationServlet`, *CCR* is `ComponentConfigReader` and *JVS* is `JwtValidationService`, all in the Java part of the module.
+* *RGP* is `RestApiGatewayProcessor` and *GRH* is `GatewayRequestHandler` of the gateway.
+* Statements about NiFi refer to the source of version 2.13.0, which this build uses.
+
+The UI was reviewed by reading the code on both sides, UI and NiFi.
+Many findings were then executed, which is marked with "executed":
+
+* The browser part ran in Jest: the real page with all its real modules. Only the server was replaced, by a small stand-in that follows the rules in NiFi's source for states, updates and validation.
+* The servlets ran in an embedded Jetty with a stand-in for NiFi's internal API.
+
+No real browser and no running NiFi was used.
+IDs are not in order, because every finding stands in the section of its severity, also if it was added or rated differently later.
+
+== Verdict
+
+The basics are in good order.
+Text from outside is escaped before it is shown, every request that changes something carries the CSRF token, component IDs are checked, and secrets are not stored in the browser.
+Apart from some labels (UI-142), all texts exist in English and German.
+
+As a tool for changing the configuration, the UI is not reliable yet.
+It reports "saved" without looking at what NiFi made of the change.
+Several everyday actions therefore end with a green message and a gateway that is down, an issuer that is not active, or a route that is still open to everyone.
+
+The findings to look at first are:
+
+* UI-101: issuers are saved on the wrong component
+* UI-102 and UI-103: a save takes the gateway down
+* UI-104 and UI-128: an open route looks protected, and a removed issuer can stay trusted
+* UI-108, UI-127 and UI-148: access rules are overwritten without a warning
+* UI-116, UI-119 and <<_ui_147,UI-147>>: a user with few rights can send requests that the gateway takes for local ones, and can reach other services through the NiFi server
+
+== Major findings
+
+[[_ui_101]]
+=== UI-101 — The issuer editor of the authenticator saves issuers on the processor, which ignores them and becomes invalid
+
+* Severity: MAJOR | Category: correctness | Evidence: executed
+* Location: `app.js:130-132`, `issuer-config.js:389-414`, `nifi-cuioss-ui/src/main/webapp/META-INF/nifi-processor-configuration:2`
+
+If the UI is opened on `MultiIssuerJWTTokenAuthenticator`, the Configuration tab writes `issuer.<name>.*` to the processor itself.
+The processor has no such properties: only the controller service accepts additional ones (`StandardJwtIssuerConfigService.java:168-181`), and the gateway those that begin with `restapi.` (RGP `:179-189`).
+NiFi marks the processor as invalid.
+
+*Consequence:* an operator adds an issuer, reads "Issuer configuration saved successfully", and the running processor stops working.
+The FlowFiles queue up, and the new issuer is not accepted anywhere.
+The issuers that are really in use, those of the controller service, are not shown at all.
+
+The controller service cannot offer the editor either.
+It is listed in the descriptor file for processors, but NiFi looks for `META-INF/nifi-controller-service-configuration` (`JettyServer.java:634-635`), and this file does not exist.
+
+Two guides recommend this tab (`doc/guides/IssuerConfigPropertiesGuide.adoc:51-73`, `doc/guides/MultiIssuerJWTTokenAuthenticatorGuide.adoc:39`).
+
+*Recommendation:* let the tab edit the controller service that the processor refers to, as the gateway view does.
+Until then, remove the tab from the authenticator and correct the guides.
+
+[[_ui_102]]
+=== UI-102 — A save that takes the gateway down is reported as successful, and the UI cannot repair the situation
+
+* Severity: MAJOR | Category: correctness, misleading message | Evidence: executed
+* Location: `api.js:351-394`, `rest-endpoint-config.js:1964-1967`
+
+The UI does not read the answer to an update.
+NiFi includes the validation status and the validation errors in it, so the information would be there.
+
+This happens when an operator adds two routes in a row to a running gateway:
+
+. Route A is saved and the gateway restarts. The relationship for A now exists, but it is not connected yet.
+. Route B is saved. The UI stops the processor, and NiFi validates it: the unconnected relationship makes it invalid.
+. The UI requests the start. NiFi accepts the request, but waits until the processor becomes valid (`StandardProcessorNode.java:1735-1764`).
+. The UI shows "Route saved and persisted to processor configuration successfully." The port is closed, and all routes are down, also the old ones.
+
+From then on every further save fails.
+NiFi reports a waiting processor as stopped (`ProcessorNode.java:188-202`), so the UI does not stop it, but NiFi refuses the change because the processor counts as running (`StandardProcessorNode.java:951-955`, `:1416-1420`).
+The Metrics tab says "The processor is stopped. Start it to collect metrics.", which leads in the wrong direction.
+
+The project knows this state: a helper of the browser tests describes it and works around it (`e-2-e-playwright/utils/processor-api-manager.js:1038-1053`, `:1243-1248`).
+The UI itself was not changed.
+
+*Recommendation:* after an update, wait for the validation result and show its errors.
+Report success only when the processor is really running, and use the field `physicalState` for this decision.
+Use the same field to decide whether the processor has to be stopped before a change; a stop request also ends a waiting start (NiFi 2.13.0, `StandardProcessorDAO.java:612-618`).
+Tell the operator which new relationship has to be connected.
+
+[[_ui_103]]
+=== UI-103 — Saving a management endpoint without roles or scopes takes the whole gateway down
+
+* Severity: MAJOR | Category: correctness | Evidence: executed
+* Location: `rest-endpoint-config.js:518-521`, `:612-617`
+
+The editor for `/health`, `/metrics`, `/status` and `/attachments` writes an empty text if the fields for roles and scopes are empty, which is the normal case.
+All eight properties must not be empty (`RestApiGatewayConstants.java:133-149` and the corresponding blocks below it).
+NiFi stores an empty text as a value; only `null` removes a property (`AbstractComponentNode.java:317-334`).
+
+*Consequence:* an operator sets the health check to "None" for a load balancer and saves.
+The processor is now invalid, the gateway stays down with all its routes, and the editor closes without a message.
+UI-102 explains why the UI cannot repair this.
+
+The route editor does it right.
+Two unit tests expect the wrong value and would have to be changed (`nifi-cuioss-ui/src/test/js/rest-endpoint-config.test.js:2215-2223`, `:2433-2441`).
+
+*Recommendation:* write `null` for empty fields.
+
+[[_ui_104]]
+=== UI-104 — An open route from the configuration file cannot be protected in the UI, although the UI says so
+
+* Severity: MAJOR | Category: security (false sense of security) | Evidence: executed
+* Location: `rest-endpoint-config.js:1600-1621`, `:850-854`, `:925-927`, `:1931-1940`
+
+The route editor does not save values that are equal to the default; it deletes the property instead.
+For a route from `cui-nifi-extensions.properties` this is wrong, because the gateway then takes the value from the file (RGP `:271-277`).
+
+*Consequence:* the file contains a route with `auth-mode=none`.
+An operator replaces "None" with "Bearer" and saves.
+The table shows "Bearer", the message says "saved", and the route still answers everyone without a token.
+The true value appears only after the page is loaded again.
+
+All other fields with a default behave the same way: methods, roles, scopes, size limit, schema, tracking, attachment timeout and "Create FlowFile".
+Related effects:
+
+* Changing a file route from `attachments` to `simple` leaves the attachment limits of the file in place. The gateway rejects this combination and skips the route, which then answers 404.
+* If the file says `create-flowfile=false` and the operator ticks "Create FlowFile", the table shows a connection, but the gateway still creates no FlowFiles.
+* Renaming a file route creates a second route with the same path, and the gateway no longer starts (GRH `:209-215`).
+* A change to a file route cannot be undone in the UI, and the table still says "Loaded from configuration file (read-only)".
+
+`doc/reference/configuration.adoc:542` promises that settings in NiFi take precedence.
+
+*Recommendation:* write explicit values for routes that come from a file, for example `auth-mode=bearer`.
+For roles, scopes and the schema the server first needs a value that means "none".
+An empty value is no solution, because it makes the processor invalid and all routes go down (RGP `:185`, executed).
+Until then, say in the form that these settings can be removed only in the file.
+Do not offer to rename such routes, and mark routes that override the file.
+
+[[_ui_105]]
+=== UI-105 — The UI ends live relationships automatically, so accepted requests vanish
+
+* Severity: MAJOR | Category: data loss | Evidence: executed
+* Location: `api.js:421-462`
+
+After every change to a running gateway, the UI looks for unconnected relationships that no property mentions, and sets them to "terminate automatically".
+Three kinds of relationships are in use without being mentioned:
+
+* routes that were created in NiFi's own dialog without `success-outcome`; the documented default is the route name
+* routes from the configuration file
+* the relationship `attachments`, which appears as soon as a cache client is set (RGP `:337-342`)
+
+*Consequence:* somebody creates a route in NiFi's dialog and has not connected it yet.
+Its requests are lost already, but with an error in the log (xref:code-review-rest-gateway.adoc#_gw_101[GW-101]), and NiFi shows the missing connection as soon as the processor is stopped.
+Then somebody else saves an unrelated change in the UI.
+From now on the route still answers `202 Accepted`, NiFi deletes the FlowFiles, and nothing shows an error, because an automatically terminated relationship is valid.
+Only connecting the relationship ends this state.
+
+Leftovers have the same effect: if a route is removed and later created again under the same name, its relationship is still set to terminate.
+
+*Recommendation:* end only the relationship of the route that was just removed, and take a name off the list when a route with this name is created.
+
+[[_ui_106]]
+=== UI-106 — Saving while requests are running can leave the gateway stopped
+
+* Severity: MAJOR | Category: race condition | Evidence: executed (effect with a slow stop, duration of a stop), likely (how often)
+* Location: `api.js:410-419`, `:383-391`
+
+Before an update, the UI stops the processor and waits for the state `STOPPED`.
+NiFi reports this state already while the processor is still stopping (`ProcessorNode.java:188-202`).
+
+Usually the stop takes a few milliseconds, also during a large upload, because the connections are closed at once.
+It takes longer in two cases:
+
+* A request is just being turned into a FlowFile. NiFi then looks again only after 100 ms.
+* A request waits for the first load of the keys. It holds the stop for up to 2.5 seconds, until Jetty interrupts it.
+
+*Consequence:* if the stop outlasts the next two requests of the UI, NiFi refuses the update.
+If it outlasts the next five, NiFi refuses the start as well.
+The UI shows the failed save, but only the browser console says that the restart failed too.
+When the operator saves again, the UI reports success, but the gateway stays stopped, because it was not running before this second save.
+The same happens without any race if one of the two steps before the start fails, the clean-up of the relationships or the reading of the revision: the start is not even requested, and the UI reports success (executed).
+
+What is not proven is how often this happens.
+
+*Recommendation:* wait until `physicalState` is `STOPPED`, repeat the start, and show a clear error if it fails.
+
+[[_ui_107]]
+=== UI-107 — After a rename, "Remove" deletes nothing and reports success
+
+* Severity: MAJOR | Category: correctness, security relevant | Evidence: executed (gateway), source (Configuration tab)
+* Location: `issuer-config.js:537-541`, `:753-763`, `:791-797`; `rest-endpoint-config.js:881-885`, `:2009-2020`, `:2041-2050`
+
+The button keeps the name that the row had when the table was drawn.
+After a rename in the same session no property has this name any more, so nothing is sent.
+The row disappears, and the UI says that the entry was removed.
+
+*Consequence:* the renamed issuer stays trusted, and the renamed route stays reachable, although the operator has seen the confirmation.
+
+The Configuration tab of the authenticator has the same problem in two other forms (`issuer-config.js:284-287`, `:410-414`).
+A rename never removes the properties of the old name, and "Remove" uses the text that stands in the name field at that moment, also if it was never saved.
+
+*Recommendation:* read the current name when the button is clicked, and treat "nothing to delete" as an error.
+
+[[_ui_108]]
+=== UI-108 — Editing an issuer twice in one session brings the old values back
+
+* Severity: MAJOR | Category: lost change | Evidence: executed
+* Location: `issuer-config.js:531-535`, `:703-721`
+
+The table row keeps the values from the time it was drawn.
+Saving updates the visible cells, but not these values.
+
+*Consequence:* an operator changes the audience and saves.
+A minute later the same issuer is opened again to change the client ID.
+The form shows the old audience, and saving writes it back without a message.
+After a rename, the second save even creates the issuer again under its old name.
+
+The route table solves this correctly (`rest-endpoint-config.js:871-878`, `:935-951`).
+
+*Recommendation:* keep the current values on the row, ideally with one shared implementation for both tables.
+
+[[_ui_110]]
+=== UI-110 — Issuer names with dots are accepted, but the server ignores such issuers
+
+* Severity: MAJOR | Category: contract between UI and server | Evidence: executed
+* Location: `utils.js:69`, `:1021`; `issuer-config.js:103-120`; `nifi-cuioss-common/src/main/java/de/cuioss/nifi/jwt/util/DynamicPropertyGroupParser.java:74-80`
+
+The UI says that names can contain dots, and separates name and property at the last dot.
+The server separates them at the first dot.
+For the server, `issuer.prod.eu.jwks-url` is the property `eu.jwks-url` of the issuer `prod`.
+
+*Consequence:* the issuer `prod.eu` is saved and displayed correctly, but the server does not use it, and all its tokens are rejected.
+The warning in the log speaks of an issuer `prod` without an `issuer` value, which nobody created.
+If there is an issuer `prod`, there is not even a warning, and removing it in the UI deletes `prod.eu` as well.
+
+Decision record 0002 protects this difference on the grounds that such keys are legal.
+That is not true for issuers: the server never supported them.
+
+*Recommendation:* reject dots in the UI and correct the decision record.
+
+[[_ui_111]]
+=== UI-111 — A failed request or a missing right looks like an empty configuration
+
+* Severity: MAJOR | Category: error handling | Evidence: executed
+* Location: `issuer-config.js:134-136`, `:458-461`; `rest-endpoint-config.js:679-685`, `:698-701`; `app.js:112-115`; `endpoint-tester.js:465-468`
+
+If loading fails, the UI shows an empty table, "No issuers configured", or a form with a sample issuer.
+Only the browser console contains the error.
+
+*Consequence:* the operator believes that the configuration is lost and starts to enter it again.
+A user with rights on the gateway, but not on the controller service, always sees "No issuers configured", although the gateway accepts tokens.
+
+One case does real damage.
+If the request for the component type fails once, the gateway is shown with the view of the authenticator.
+An issuer saved there is written to the gateway processor, which then becomes invalid and goes down.
+
+*Recommendation:* show the error with a button to try again, and allow changes only after the current state has been loaded.
+
+[[_ui_112]]
+=== UI-112 — The help texts explain settings that do not exist
+
+* Severity: MAJOR | Category: documentation | Evidence: source; executed for the issuer example
+* Location: `nifi-cuioss-ui/src/main/webapp/index.html:98-257`, `utils.js:366-367`, `:378`, `:397`, `:399`, `:406`, `:422-424`, `:429`, `:431-439`; the German texts have the same faults (`utils.js:784-785`, `:796`, `:815-857`)
+
+The rows on paths, methods, schema errors, disabled routes, attachments, inline content and the client ID come from the "?" texts next to the form fields, the others from the Help tab.
+
+[cols="2,2", options="header"]
+|===
+|Help text |Reality
+
+|`jwt.issuer.<issuer-name>.jwks.url`, `jwt.issuer.local.jwks.file` |`issuer.<name>.jwks-url`, `issuer.<name>.jwks-file`, and `issuer.<name>.issuer` is required
+|`Required Scopes = read write admin`, `Required Roles = user manager` |Values are separated by commas only. The first example is one scope with the name "read write admin", the second is one role.
+|`jwt.scopes` and `jwt.roles` are "Space-separated" |They are separated by commas.
+|"JWKS are cached for 5 minutes by default" |The default is one hour.
+|"Use the JWKS Validation button" |The button is called "Test Connection".
+|Paths match "with this path prefix" |A route never matches by prefix.
+|Without a list, a route accepts "all methods" |Only GET, POST, PUT and DELETE. PATCH, HEAD and OPTIONS are answered with 405 (executed).
+|Schema errors are "rejected with HTTP 400" |The status is 422.
+|"Disabled routes are ignored during request matching" |They match and answer 404. A disabled route therefore also hides a placeholder route that would match the same path.
+|Uploads after the attachment timeout "return 409" |They are accepted with 202; the gateway does not know this timeout.
+|Keys can be given as "inline content" |The server does not support this type (UI-121).
+|The client ID is compared with `azp` or `client_id` |Only `azp` counts. The library can also use `client_id`, but this is switched off by default, and no setting switches it on.
+|"Missing Scopes" is a possible result of the token check |The token check does not look at scopes (UI-122).
+|"Monitor failed validations in the Metrics tab" (authenticator) |This tab says only that there are no metrics for the authenticator.
+|"Version: 1.0.0" |A fixed text in the page.
+|===
+
+*Consequence:* the service accepts any property name, so the copied example causes no error in the dialog.
+No issuer is created, and the service cannot be enabled (executed).
+The message in the log and in the bulletin of the service says only that at least one issuer is needed, not that the property names are wrong.
+The example for scopes creates a requirement that no token can fulfill.
+
+*Recommendation:* correct the texts, keep them short, and link to the reference documentation for the syntax.
+The page takes most of them from `utils.js` (`app.js:206-212`), so correct them there, in both languages.
+Let the service warn about property names it does not know.
+
+[[_ui_113]]
+=== UI-113 — One wrong path in the route form stops all routes
+
+* Severity: MAJOR | Category: missing validation | Evidence: executed
+* Location: `rest-endpoint-config.js:1570-1598`; GRH `:209-218`
+
+The form checks whether a route name exists already, but accepts any path that is not empty.
+The gateway builds all routes at the start and gives up if one of them is wrong.
+
+Each of these inputs is saved with a green message and takes all routes down:
+
+* the path of another route, or a path that the gateway uses itself, such as `/health`
+* a placeholder that is not closed, such as `/items/{id`, that is used twice, or whose name contains a hyphen or an underscore, such as `/users/{user-id}`
+* a schema that cannot be read or is not valid
+* the path of a route that is switched off, because these are registered as well (RGP `:346-349`)
+
+NiFi shows the processor as valid and running, and repeats the start again and again.
+A path without a leading slash does not stop anything, but the route can never be reached.
+The failing starts were also confirmed with the real gateway (xref:code-review-rest-gateway.adoc#_gw_120[GW-120]).
+
+*Recommendation:* check these rules in the processor (`customValidate`), so that NiFi's own dialog is protected too, and repeat the simple ones in the form.
+
+[[_ui_115]]
+=== UI-115 — Saving a route or a management endpoint restarts the gateway without saying so
+
+* Severity: MAJOR | Category: availability, missing warning | Evidence: executed (stop and start, loss of waiting requests), source (missing text)
+* Location: `api.js:361-365`, `:383-391`
+
+Saving a route or a management endpoint stops and starts a running gateway.
+A test of the project confirms this, with simulated answers of NiFi, for the function that both use (`api.test.js:344-384`).
+All routes are unavailable for a moment, open requests are cut off, and requests that were already answered with `202 Accepted` but not yet processed are lost.
+With a few requests per second this is likely at every save, because a request can wait up to a second in the queue even if the gateway has nothing else to do (xref:code-review-rest-gateway.adoc#_gw_110[GW-110]).
+The cause of the loss is xref:code-review-rest-gateway.adoc#_gw_107[GW-107]; this finding is about the missing warning.
+
+The UI mentions the restart neither before nor after.
+The only hint is the help for the listening port, "Changing this requires a processor restart." (`utils.js:416`), which suggests that other changes do not need one.
+
+*Recommendation:* say before the save that the gateway restarts and what this means, and describe it in the guide.
+
+[[_ui_116]]
+=== UI-116 — A NiFi user who may only view the processor can send requests that count as local
+
+* Severity: MAJOR | Category: security (privilege escalation) | Evidence: executed (servlet and gateway), source (NiFi asks only for the right to read)
+* Location: GPS `:328-372`, `:419-421`; GRH `:417-421`
+
+The servlet behind the Endpoint Tester sends a request with a method, path, headers and body of the user's choice to the gateway.
+Only a query in the path is refused.
+The only permission it asks for is the right to read the processor (`StandardNiFiWebConfigurationContext.java:373-376`), and NiFi's menu offers the page to everybody who has this right.
+The request reaches the gateway from the loopback address, and the authentication mode `local-only` accepts such requests without a token.
+
+*Consequence:* in a NiFi with several teams, a user with a view-only role can do two things that the role does not allow:
+
+* create FlowFiles on every route with `local-only`, also if the route requires roles, because these are not checked for local requests without a token (xref:code-review-rest-gateway.adoc#_gw_106[GW-106])
+* read the status of a request and add attachments to it, if request tracking is configured and the user knows the trace ID
+
+*Recommendation:* require the right to change the processor for test requests.
+NiFi's REST API returns it with the processor (`permissions.canWrite`), and the servlets can already call this API with the user's login (CCR `:166-169`).
+UI-117 has to be repaired first, because this call often fails in a secured NiFi, and then nobody could use the tester.
+Refuse components that are not a gateway.
+Describe that `local-only` includes the users of the NiFi UI.
+
+[[_ui_119]]
+=== UI-119 — The target checks of the tester can be bypassed, so other services on the NiFi host can be reached
+
+* Severity: MAJOR | Category: security (server-side request forgery) | Evidence: executed (another local service, token request), source (management server)
+* Location: GPS `:344-367`, `:799-801`, `:864-873`, `:1150-1162`
+
+The servlet joins the address of a test request from the host, the port and the path of the user.
+It does not check that the path starts with a slash, and the check that follows looks only at the host.
+A path that starts differently can change the port, and the request no longer goes to the gateway.
+Method, headers and body are free, and the caller gets the complete answer.
+
+For token requests, only the host is compared with the configured issuers, not the scheme and the port.
+A secret can be sent to `http://` or to another port of the same host.
+
+*Consequence:* a user who may only view the processor can reach every HTTP service that listens on the loopback address of the NiFi host.
+Such services often have no login, because they rely on being reachable only locally.
+One of them always exists: NiFi's own management server (`StandardManagementServerAddressProvider.java:33-39`), which gives out diagnostics of the whole system.
+The Javadoc of the class names exactly this access as the one to prevent (GPS `:799-801`), and the reference calls the test requests "SSRF-protected" (`doc/reference/configuration.adoc:689`).
+If the gateway uses TLS, only services with a certificate that the JVM trusts can be reached.
+
+*Recommendation:* require a leading slash, build the address from its parts instead of joining text, and compare scheme, host and port before the request is sent.
+Check the type of the component as well: the port comes from a property that a component of any type can have (executed).
+
+[[_ui_127]]
+=== UI-127 — The UI does not notice changes by other users and silently restores old access rules
+
+* Severity: MAJOR | Category: lost change, fails open | Evidence: executed
+* Location: `api.js:318-322`, `:367-382`, `:559-563`
+
+NiFi protects against simultaneous changes with a revision number.
+The UI reads the newest number directly before each update, so NiFi practically never reports a conflict.
+
+*Consequence:* two administrators open the same route.
+The one who saves last silently restores the old values of all other fields.
+In a test, a route that one administrator had just protected with a token and a role was open to everybody again after the other one had changed the size limit.
+The UI reported success both times.
+
+The old values are those of the moment when the page was loaded, which can be hours ago.
+A second person is not even necessary: a second tab, or a change in NiFi's own dialog, is enough.
+
+*Recommendation:* send the number that belongs to the displayed values, and offer to reload on a conflict.
+
+[[_ui_128]]
+=== UI-128 — Issuers from the configuration file or the environment are not shown, and "Remove" does not remove them
+
+* Severity: MAJOR | Category: misleading display, security relevant | Evidence: executed (server), source (display)
+* Location: `issuer-config.js:448-462`, `endpoint-tester.js:428-440`; `IssuerConfigurationParser.java:84-90`, `:118-147`
+
+The table contains only the issuers of the controller service.
+In the Kubernetes deployment that the reference describes (`doc/reference/configuration.adoc:600-621`), the issuers come from the environment.
+The table then always says "No issuers configured", although their tokens are accepted.
+
+If the same name exists in both places, the server merges the values.
+A field that is left empty in the form gets the value of the file.
+"Remove" deletes only the part in the service.
+
+*Consequence:* an operator removes an issuer and reads that it was removed.
+The issuer stays trusted with the values of the file, and the table no longer shows it.
+
+For routes the UI shows the source.
+
+*Recommendation:* let the server return all issuers with their source, and mark those that cannot be removed in the UI.
+
+[[_ui_147]]
+=== UI-147 — Three endpoints work without checking the permission for the processor
+
+* Severity: MAJOR | Category: security (missing authorization, false claim) | Evidence: executed
+* Location: JWKS `:140-224`, `:380-411`, `:553-595`; `ProcessorIdValidationFilter.java:45-55`, `:107-110`; `doc/architecture/gateway.adoc:186-189`
+
+The filter in front of the servlets checks only the form of the processor ID.
+Its Javadoc says that every servlet behind it checks the user's permission by reading the processor.
+`validate-jwks-file` and `validate-jwks-content` never do this.
+`validate-jwks-url` tries, but goes on if the processor does not exist.
+
+*Consequence:* every user who can log in to NiFi, even without a single right in the flow, can use them with an invented processor ID:
+
+* `validate-jwks-file` tells which files exist below the directory of `nifi.properties`. For a file that is not a key set, the answer quotes the first character that does not fit. For a path outside, it names the absolute path of the directory.
+* `validate-jwks-url` makes the NiFi server send a request to any public address, which can reveal the server's address or pass a filter that trusts it.
+Private addresses are blocked, unless the header names a component with `Allow Private Network Addresses for JWKS`.
+Then everybody who may read this component can test every internal address, also the one of the NiFi server itself, and the answer tells the status or the first character that does not fit.
+
+Two details make the file endpoint weaker than intended.
+The file is read completely without a size limit, and a symbolic link below the directory is followed to any target, because the path is only normalized, not resolved.
+
+The architecture document calls the three endpoints protected ("Yes (via `ProcessorIdValidationFilter`)").
+Users who are not logged in are stopped by NiFi before they reach the servlet.
+
+*Recommendation:* read the processor at the start of every request, and stop with 403 or 404 if this fails.
+Return one general message for all files that are not a key set, resolve the real path before the comparison, and limit the size.
+
+[[_ui_148]]
+=== UI-148 — Adding a route can make another route disappear from the table
+
+* Severity: MAJOR | Category: misleading display, overwritten setting | Evidence: executed
+* Location: `rest-endpoint-config.js:1985-1987`, `:843`, `:860`
+
+Before the first route is added, the table contains one row with the text "No routes configured".
+The code that removes this row looks for the style class `empty-state`.
+Normal rows use the same class for a dash: if the route has no list of methods, which is the default of the form, or if it creates no FlowFile.
+The first such row is then removed from the table.
+
+Example: a gateway has the routes `orders`, without a list of methods and with the role `ADMIN`, and `users`.
+After the route `later` was added, `orders` is gone from the table.
+
+*Consequence:* the missing route is still active in the gateway, but it is missing in the table, in the connection overview and in the export for configuration files, until the page is loaded again.
+The check for existing names looks at the table only.
+An operator who misses the route and enters it again overwrites it with a green message, including its authentication mode, roles and scopes.
+In the example the role `ADMIN` was gone after that, so every valid token is accepted.
+
+*Recommendation:* give the row for "no routes" its own class.
+
+== Minor findings
+
+[[_ui_109]]
+=== UI-109 — An issuer with a key file cannot be changed after the page has been loaded again
+
+* Severity: MINOR | Category: correctness | Evidence: executed
+* Location: `utils.js:1112-1113`, `issuer-config.js:374-387`, `:145`
+
+The final check always requires a JWKS URL, also for the source types "File" and "Memory", where the URL field is hidden.
+For a new issuer this does no harm, because the hidden field still contains the sample address.
+For an issuer that was loaded from NiFi the field is empty.
+
+*Consequence:* an operator opens an issuer with a key file to change its audience and gets "JWKS URL: URL is required." for a field that is not visible.
+There is a way around: switch to "URL", enter any address, switch back to "File" and save.
+
+An issuer with `jwks-file` but without `jwks-type` is valid for the server.
+The UI shows it as type "URL" with an empty field, and an operator who fills in the field deletes the file setting without being told.
+
+The unit test does not notice this, because it replaces the check with one that always succeeds (`nifi-cuioss-ui/src/test/js/issuer-config.test.js:33`).
+
+*Recommendation:* check the URL only for the type "URL", and derive a missing type in the same way as the server.
+
+[[_ui_114]]
+=== UI-114 — Issuers cannot be changed while the gateway runs, and the UI says so only after the attempt
+
+* Severity: MINOR | Category: missing function, documentation | Evidence: executed
+* Location: `api.js:556-564`
+
+NiFi changes a controller service only if it is disabled (`StandardControllerServiceNode.java:449-454`).
+A running gateway needs the service enabled.
+For processors the UI stops, changes and starts; for the service it does nothing of this kind.
+
+*Consequence:* every attempt to add, change or remove an issuer on a running gateway ends with NiFi's own message, "Cannot modify configuration of ... Please disable the Controller Service first."
+Nothing is changed, and the message names the remedy, but the UI gives no hint before the attempt and offers no way to do it.
+The Quick Start promises that the tab manages the issuers "directly from the gateway UI" (`doc/guides/QuickStart.adoc:191`).
+
+*Recommendation:* show the state of the service.
+If it is enabled, make the form read-only and explain why.
+The UI could also do the whole sequence, but NiFi disables a service only after all processors that use it were stopped (`StandardControllerServiceNode.java:408-426`).
+The confirmation would have to name them.
+
+[[_ui_117]]
+=== UI-117 — "Fetch Token" works only if NiFi listens on `localhost` and the JVM trusts its certificate
+
+* Severity: MINOR | Category: correctness, misleading message | Evidence: source
+* Location: GPS `:803-849`; CCR `:186-245`, `:402-413`
+
+To find out which identity providers are allowed, the servlet calls NiFi's REST API at `localhost`, with the trust settings of the JVM.
+A secured NiFi usually listens on one host name and uses its own truststore, which the JVM does not know.
+The Javadoc says that the JVM is configured accordingly, but this is true only for the test environment of this project.
+
+*Consequence:* the call fails, the list stays empty, and the user reads "Token endpoint host not allowed".
+The log speaks of a blocked SSRF attack.
+
+The same message appears if an identity provider uses another host for its tokens than for its issuer, as Google does.
+Only the hosts of the configured issuers are allowed, and "Discover" even fills in the address that "Fetch Token" then refuses.
+
+*Recommendation:* read the service through NiFi's internal API, as the token check does (JVS `:231-247`), and report a failed lookup as such.
+Allow the token address that the discovery document of a configured issuer names.
+
+[[_ui_118]]
+=== UI-118 — Metrics, tester and token check do not support parameters or other listen addresses
+
+* Severity: MINOR | Category: correctness | Evidence: executed (address, port), source (certificate, issuers with parameters)
+* Location: GPS `:232`, `:359`, `:419-435`; `metrics.js:217-220`
+
+* The gateway is always called at `localhost`. If it listens on one specific address, the Metrics tab says permanently that the processor is stopped, and the tester answers 503.
+* If the gateway uses TLS, its certificate has to be valid for `localhost`, and the JVM has to trust it. Otherwise the tester answers 503, and the Metrics tab says "Unable to load metrics." all the time.
+* A port that is set with a NiFi parameter, such as `+#{gateway.port}+`, leads to the error `+For input string: "#{gateway.port}"+`.
+* Issuers whose settings use parameters fail in the token check, because the text `#{...}` is taken literally.
+
+*Recommendation:* use the configured address and resolve parameters, or say in the UI that these cases are not supported.
+
+[[_ui_120]]
+=== UI-120 — Unexpected data leads to wrong answers
+
+* Severity: MINOR | Category: error handling | Evidence: executed (first six points), source (the last)
+* Location: GPS `:346-347`, `:377`, `:488-489`, `:653-655`, `:735-737`, `:780-784`
+
+* A number or an object as `body`, or a list as `headers`, causes a `ClassCastException` and an error page with status 500. The other two servlets handle this case.
+* If the identity provider answers with an HTML page, the user reads "Invalid JSON request body" with status 400, as if the own request were wrong.
+* An `expires_in` value that is sent as text makes the whole token request fail with an error page.
+* A port that is not a number leads to an error that quotes Java's own message (UI-118).
+* A key set whose `keys` field is not a list is refused in the key source test with "Invalid field type: expected a string value", which describes a different fault (JWKS `:125-129`, `:669`).
+* The limit of 10 seconds for requests of the servlets ends when the answer begins. If a server then stops sending, the request waits until NiFi ends it, by default after 60 seconds (`nifi.web.request.timeout`). What this means for the key source test is described in xref:security-review.adoc#_sec_115[SEC-115].
+* The answers of the gateway and of the identity provider are read without a size limit.
+
+*Recommendation:* handle these cases like the other servlets, and separate errors in the request from errors in the answer.
+
+[[_ui_121]]
+=== UI-121 — The key source test says "OK" for sources that the server refuses, and refuses others that work
+
+* Severity: MINOR | Category: misleading result | Evidence: executed (test), source (server)
+* Location: `issuer-config.js:172`, `:330-350`; JWKS `:445-451`, `:565-616`, `:655-683`
+
+Accepted by the test, but not at run time:
+
+* addresses with `http://`. The server skips such an issuer by default (`IssuerConfigurationParser.java:452-460`) and cannot use it with that option switched off either (xref:code-review-jwt-core.adoc#_core_107[CORE-107]).
+* the type "Memory", which the form offers and recommends, but the server does not support (`IssuerConfigurationParser.java:372-376`)
+* key sets without a usable key, because the test only looks for a `keys` list that is not empty. Even `{"keys":[1]}`, `{"keys":[{}]}` and a set with only a symmetric key are "OK".
+
+Refused by the test, but accepted at run time:
+
+* key files outside the directory of `nifi.properties`. The system property `nifi.jwks.allowed.base.path` that is meant to change this directory is never read in a real NiFi, because NiFi always sets the other one, which is checked first.
+* addresses with a query, for example `https://login.microsoftonline.com/<tenant>/discovery/keys?appid=<id>`, which Entra ID needs for applications with their own signing keys, and IPv6 addresses. The test answers "Invalid URL: Invalid character detected", because it checks the whole address with a rule that is made for the path only.
+
+*Recommendation:* let the test use the same parser and the same settings as the service, and remove "Memory" until it is supported.
+
+[[_ui_122]]
+=== UI-122 — The token check does not look at roles and scopes, although its answer says so
+
+* Severity: MINOR | Category: misleading contract | Evidence: executed (display), source (servlet)
+* Location: JVS `:306-313`; `JwtVerificationServlet.java:44-47`, `:297-299`; `token-verifier.js:75-107`
+
+The answer contains a field `authorized`, but it always has the same value as `valid`.
+The Javadoc says that the servlet uses "the same configuration and logic" as the processor, which also checks the required roles and scopes.
+The UI shows none of the three fields `authorized`, `roles` and `scopes`.
+
+*Consequence:* a token without the required role is shown as valid.
+An operator who uses the tab to find out why a request was rejected gets no hint.
+
+*Recommendation:* check the requirements of the processor and show the result, or remove the field and say what is not checked.
+
+[[_ui_123]]
+=== UI-123 — "None" can be combined with "Bearer", and the route is then open
+
+* Severity: MINOR | Category: security, ambiguity | Evidence: executed
+* Location: `auth-mode-chip-input.js:14`, `:58-59`; `doc/reference/configuration.adoc:193`
+
+The gateway treats every combination with `none` as open (xref:code-review-rest-gateway.adoc#_gw_106[GW-106]).
+The input even leads into this combination: the last entry cannot be removed, so "Bearer" has to be added before "None" can be taken away.
+An operator who forgets the second step sees both labels and assumes that a token is needed.
+The reference invites the combination and does not say which value wins.
+
+*Recommendation:* make "None" exclusive in the input, and reject the combination in the gateway.
+
+[[_ui_124]]
+=== UI-124 — Renaming a disabled issuer enables it
+
+* Severity: MINOR | Category: security (fails open) | Evidence: executed
+* Location: `issuer-config.js:389-403`, `:634-646`
+
+The server supports `issuer.<name>.enabled=false`; the UI does not know this property.
+On a rename it deletes all old properties, including this one, and does not write it for the new name.
+The table never shows that an issuer is disabled.
+
+The alternative name `jwksUri` is not known either.
+Such an issuer is displayed with the source "(inline)".
+
+*Recommendation:* show and edit `enabled`, and copy unknown properties on a rename.
+
+[[_ui_125]]
+=== UI-125 — A failed clean-up after a rename is ignored
+
+* Severity: MINOR | Category: error handling, security relevant | Evidence: executed
+* Location: `issuer-config.js:643-645`, `rest-endpoint-config.js:1939`
+
+If the old properties cannot be read, the UI saves the new name and hides the failure.
+For a route it reports success; for an issuer the form closes without a message.
+The old issuer stays trusted, or the old route stays active.
+For a route, both entries then have the same path, and the gateway does not start.
+The comment calls these entries "orphans", but they are fully effective.
+
+*Recommendation:* cancel the rename and show the error.
+
+[[_ui_126]]
+=== UI-126 — Adding an issuer under an existing name overwrites it
+
+* Severity: MINOR | Category: missing validation | Evidence: executed
+* Location: `issuer-config.js:374-387`, `:723-743`
+
+The route form rejects a name that exists already, the issuer form does not.
+The existing issuer is replaced, the table shows two rows with the same name, and removing one of them deletes the only issuer.
+
+*Recommendation:* use the same check as the route form.
+
+[[_ui_129]]
+=== UI-129 — Input that the server cannot use is saved without a message
+
+* Severity: MINOR | Category: missing validation | Evidence: executed
+* Location: `rest-endpoint-config.js:1431-1438`, `:1524-1536`; `RouteConfigurationParser.java:211-228`
+
+* The size limit accepts any text. "100 KB" is saved, but the gateway expects a plain number, logs a warning and uses the global limit.
+* If schema validation is ticked and the schema is left empty, the route is saved without validation.
+
+*Recommendation:* use a number field with a unit, and require a schema if the box is ticked.
+
+[[_ui_130]]
+=== UI-130 — Attachment timeouts in other units are replaced by 30 seconds
+
+* Severity: MINOR | Category: data loss | Evidence: executed
+* Location: `rest-endpoint-config.js:122-126`, `:1154-1158`, `:1618-1619`
+
+The form knows only `sec`, `min`, `hr` and `day`.
+NiFi also accepts "5 mins", "1 hour" or "30s".
+Such a value is displayed as 30 seconds, and the next save deletes it.
+
+*Recommendation:* accept all spellings of NiFi, or leave an unknown value untouched.
+
+[[_ui_131]]
+=== UI-131 — The metrics page shows zero for events that happened
+
+* Severity: MINOR | Category: correctness, misleading display | Evidence: executed (tiles), source (the others)
+* Location: `metrics.js:19-30`, `:213-216`, `:241-270`, `:341-397`
+
+The page has a fixed list of nine gateway events, which it shows also if they never happened.
+It writes their names in capital letters, but the server sends small letters.
+The nine tiles therefore always show 0, and the real numbers appear further down as additional tiles.
+
+*Consequence:* after 85 rejected tokens the section "Gateway Events" begins with "AUTH FAILED 0".
+The right tile "Auth Failed 85" follows behind the nine wrong ones, with nearly the same name.
+The section "Token Validation" at the top of the page and the exports show the right numbers.
+Events that appear only among the gateway events, for example a missing token or a full queue, look at first sight as if they had never happened.
+
+Smaller points on the same page:
+
+* The event `handler_error`, an internal error of the gateway, is missing in the list.
+* If the metrics endpoint is switched off, the page says that metrics are available for gateways only.
+* The CSV and Prometheus exports contain no time. The JSON export contains the time of the click, not the time of the data, which can be old if the gateway is down.
+
+The unit test does not notice the wrong names, because its test data uses capital letters as well (`nifi-cuioss-ui/src/test/js/metrics.test.js:100-104`).
+
+*Recommendation:* use the names of the server, and take the test data from a real answer of the gateway.
+Use a separate message for a disabled endpoint, and the time of the last successful read in all exports.
+
+[[_ui_132]]
+=== UI-132 — The issuer form starts with sample values and shows a hidden field as the source
+
+* Severity: MINOR | Category: misleading default | Evidence: executed (sample values), source (hidden field)
+* Location: `issuer-config.js:30-38`, `:80-86`, `:511-512`, `:709-710`
+
+"Add Issuer" fills the form with sample values as if they were real, including the audience `sample-audience`.
+An operator who overlooks this optional field creates an issuer that rejects all tokens.
+
+If the type is changed to "File", the table still shows the sample URL as the source, because the hidden field is not empty.
+
+*Recommendation:* show examples as placeholders, and choose the displayed source by type.
+
+[[_ui_133]]
+=== UI-133 — Credentials can be sent to the identity provider that was selected before
+
+* Severity: MINOR | Category: security | Evidence: executed
+* Location: `endpoint-tester.js:456-498`
+
+If the discovery of the token endpoint fails, or if an older answer arrives late, the field keeps the address of the previous issuer.
+"Fetch Token" then sends the secret or the password for issuer B to issuer A.
+
+*Recommendation:* clear the field when the selection changes, and ignore answers that do not belong to the current selection.
+
+[[_ui_134]]
+=== UI-134 — The tester does not show how a route behaves for a real client
+
+* Severity: MINOR | Category: misleading result | Evidence: executed (colors), source (the others)
+* Location: `endpoint-tester.js:192-222`, `:282`, `:297-303`; GPS `:359`
+
+* All requests come from the NiFi host. A route with `local-only` answers without a token, while a remote client would get 401. The Quick Start recommends the tester for exactly this check (`doc/guides/QuickStart.adoc:171`).
+* Values for `{placeholder}` routes cannot be entered.
+* New routes appear in the list only after a reload.
+* Redirects and the status 0 are shown in green, and the explanation in an error answer is dropped.
+
+*Recommendation:* say in the tab where the requests come from, and mark routes with `local-only`.
+
+[[_ui_135]]
+=== UI-135 — Late answers and double clicks lead to wrong states
+
+* Severity: MINOR | Category: race condition | Evidence: executed (first and last point), source (second point)
+* Location: `token-verifier.js:46-68`, `issuer-config.js:306-309`, `:327-354`, `rest-endpoint-config.js:511-533`, `:1460-1463`
+
+* If two tokens are checked quickly one after the other, the result of the first can appear below the second.
+* The "OK" of the key source test stays visible after the address was changed.
+* Save buttons stay active during a save, which can take several seconds. A second click starts the sequence of stop, change and start again. A new route then appears twice in the table, or replaces another row (<<_ui_148,UI-148>>).
+
+*Recommendation:* use a counter as in `metrics.js:197-212`, and disable the form during a save.
+
+[[_ui_136]]
+=== UI-136 — Removing the last route switches off health check and metrics
+
+* Severity: MINOR | Category: missing warning | Evidence: executed (messages), source (gateway)
+* Location: `rest-endpoint-config.js:2029-2056`; RGP `:279-285`
+
+Without routes the gateway does not open its port, on purpose.
+The UI only says that the route was removed.
+A load balancer then reports the instance as down.
+
+*Recommendation:* mention this in the confirmation dialog.
+
+[[_ui_137]]
+=== UI-137 — A property that is not set can be reported as set
+
+* Severity: MINOR | Category: correctness | Evidence: source, executed (display)
+* Location: CCR `:293-301`, `:311-342`
+
+If a reference to a controller service is empty and exactly one suitable service exists, the reader returns this service as the configured one.
+The comment explains this with a behavior of NiFi that version 2.13.0 does not have: NiFi returns the reference like any other value.
+
+*Consequence:* the token check of a processor without a linked service tests the token against a service that this processor does not use.
+The gateway page itself is not affected: it reads the property directly and says that no service is linked.
+
+*Recommendation:* remove the guess.
+
+[[_ui_138]]
+=== UI-138 — The property export contains a placeholder instead of the schema
+
+* Severity: MINOR | Category: correctness | Evidence: executed
+* Location: `rest-endpoint-config.js:1727-1729`; `doc/guides/QuickStart.adoc:150`
+
+The export for configuration files writes `<see processor properties>` as the schema.
+The gateway takes this text for a file name and does not start: `NoSuchFileException: <see processor properties>`.
+
+*Recommendation:* export the real value.
+
+[[_ui_139]]
+=== UI-139 — The rule of decision record 0001 is not followed everywhere
+
+* Severity: MINOR | Category: consistency | Evidence: executed (example field), source (the others)
+* Location: `chip-input.js:158-160`; `endpoint-tester.js:62`, `:80`, `:122`; `rest-endpoint-config.js:1388`, `:1394`; `token-verifier.js:25-26`
+
+The record says that elements with attributes are built with DOM methods, and that a value which must go into an attribute as text has to pass an escaper for attributes.
+These places do neither, with translated texts or fixed labels, so none of them can be exploited.
+One is visibly broken: the example `{"type":"object","properties":{}}` contains quotation marks, and the field shows only `{`.
+
+*Recommendation:* set these attributes through the DOM, and add a check for the pattern.
+Both decision records still have the status "Proposed".
+
+[[_ui_140]]
+=== UI-140 — Parts of the UI cannot be used with a keyboard or a screen reader
+
+* Severity: MINOR | Category: accessibility | Evidence: source
+* Location: `app.js:24-60`; `utils.js:1185-1235`; `chip-input.js:97-105`, `:189-218`; `context-help.js:49`, `:122`; `nifi-cuioss-ui/src/main/webapp/css/modules/base.css:92-104`
+
+* The sections of the Help tab open only with a mouse.
+* Tabs do not say which one is selected, and the arrow keys do nothing.
+* The confirmation dialog is not marked as a dialog and does not keep the focus.
+* In the input fields with suggestions, the highlighted entry is not announced.
+* A style rule makes everything invisible that is marked with `aria-hidden`. Decorative icons can therefore not be hidden from screen readers alone.
+* The help panels are regions without a name, and the help button sits inside the label of its field.
+
+The accessibility tests do not find this.
+One scan covers a tab of the gateway with an open help text, but with five rules switched off.
+The others scan the view of the authenticator directly after loading.
+
+*Recommendation:* use native `button`, `details` and `dialog` elements, and test the gateway view with an open editor, a dialog and a message.
+
+[[_ui_141]]
+=== UI-141 — Messages and buttons do not have enough contrast
+
+* Severity: MINOR | Category: accessibility | Evidence: source (calculated), executed (first row)
+* Location: `nifi-cuioss-ui/src/main/webapp/css/modules/base.css:593-602`, `:621-631`, `:732-742`; `nifi-cuioss-ui/src/main/webapp/css/modules/endpointTester.css:103-113`, `:157-169`, `:229-238`; `nifi-cuioss-ui/src/main/webapp/css/modules/endpointConfig.css:329-338`, `:357-360`, `:558-561`; `nifi-cuioss-ui/src/main/webapp/css/modules/tokenVerifier.css:195-200`
+
+WCAG 2.1 AA requires 4.5 to 1 for normal text.
+
+[cols="3,1", options="header"]
+|===
+|Element |Contrast
+
+|Buttons "Fetch Token" and "Discover" in the tester |1.09
+|Success message |1.90
+|Success status in the tester |2.14
+|Label "Expired" in the token check |2.42
+|Error message |3.03
+|Label "Disabled" |3.25
+|Form errors and 5xx status in the tester |3.46
+|4xx status in the tester |3.79
+|===
+
+The two buttons set a light background, but no text color, and inherit white from the general button style.
+On the screenshots of the browser tests, "Fetch Token" can hardly be read (for example build run 51856814620).
+
+The accessibility tests do not see this.
+The rule for contrast runs only on the start page of the authenticator, before a message appears, and it is switched off in the only scan of the gateway page (`07-verify-context-help.spec.js:208`).
+
+*Recommendation:* use darker colors, and scan every tab, also with visible messages.
+
+[[_ui_142]]
+=== UI-142 — Some texts exist only in English
+
+* Severity: MINOR | Category: translation | Evidence: source
+* Location: `rest-endpoint-config.js:163`, `:425`, `:1169`, `:1350`, `:1389`, `:1395`; `issuer-config.js:285`, `:347`, `:512`; `auth-mode-chip-input.js:17-21`; `endpoint-tester.js:571`
+
+Some are labels for screen readers, others are visible, such as the bold words of the Help tab (`index.html:109-199`).
+The names of the authentication modes are translated in the tables, but not in the input field: in German the table shows "Nur lokal", and the editor of the same row "Local Only".
+The editor for management endpoints always shows the method `GET`, although `/attachments` uses `POST`.
+
+*Recommendation:* move the texts into the dictionaries.
+
+[[_ui_149]]
+=== UI-149 — The route table shows what the settings say now, not what the gateway does
+
+* Severity: MINOR | Category: duplication, misleading display, security relevant | Evidence: executed (gateway, servlet), source (display in the browser)
+* Location: GPS `:86-108`, `:931-934`, `:947-1064`, `:1106-1136`; `rest-endpoint-config.js:138-155`, `:191-205`, `:671-692`; `nifi-cuioss-rest-processors/.../rest/config/RouteConfigurationParser.java:108-179`, `:250-260`; RGP `:251-285`, `:328-342`
+
+Three places read the settings of a route, each with its own code: the gateway, the servlet behind `/gateway/config`, and the browser.
+The servlet also has its own copy of the names: 14 for a route, and 22 for the gateway itself, such as the port, the limits and the management endpoints.
+
+A comment in the browser code calls the answer of the servlet the "authoritative source".
+But the servlet does not ask the gateway.
+It reads the configuration file anew for every request, while the gateway uses what it read at its last start.
+
+[cols="3,2,3", options="header"]
+|===
+|Situation |The table shows |The gateway does
+
+|In the file, `auth-mode: none` is changed to `bearer` while the gateway runs
+|"Bearer"
+|The route stays open until the gateway is started again
+
+|Attachment limits without `tracking-mode=attachments`
+|an ordinary route
+|It has dropped the route (xref:code-review-rest-gateway.adoc#_gw_120[GW-120]). Requests get 404, or no connection at all if it was the only route
+
+|`auth-mode` with a typing error, such as `bearrer`
+|the misspelled word
+|It asks for a token
+
+|`tracking-mode` with a typing error, such as `simpel`
+|the badge "Tracking"
+|It tracks nothing and writes a WARN
+
+|No cache client is set, which is the default
+|`/status` and `/attachments` are "Enabled"
+|It has neither of the two, so requests get 404
+|===
+
+*Consequence:* an operator closes an open route in the file, sees "Bearer" in the UI and believes that the route is closed.
+The reference says that such a change needs a restart of the processor (`doc/reference/configuration.adoc:588`), the UI does not.
+The rating is not higher because the reference names the restart, the difference in the first row ends with the next start, and the other rows mislead without weakening the protection.
+
+*Recommendation:* say in the UI that changes in the file count only after the next start.
+Better still, let the gateway report the routes it really serves, and mark every difference in the table.
+Move `RouteConfigurationParser`, the classes it needs (`RouteConfiguration`, `AuthMode`, `TrackingMode` and the log messages) and the names of the settings to `nifi-cuioss-common`, so that the servlet and the gateway use the same code, as they already do for issuers.
+
+== Observations
+
+[[_ui_143]]
+=== UI-143 — Unused code, texts and styles
+
+* Severity: INFO | Category: dead code | Evidence: source
+* Location: `api.js:471-489`, `utils.js:1093-1099`, `:1153`, `app.js:243`, `nifi-common-init.js:11`
+
+* The functions `getConnectedRelationships` and `validateProcessorIdFromUrl` are used only by their own tests. Two `cleanup` functions do nothing, and `jwtUICleanup` is never called.
+* Error titles that callers pass to `displayUiError` are never shown, because the table for them is always empty.
+* Seven translated texts are not used.
+* Of the style classes, 43 of 76 in `base.css`, 10 of 14 in `jwksValidator.css` and 19 of 35 in `metrics.css` do not appear in the page or the code. `jwksValidator.css` uses variables that do not exist.
+
+[[_ui_144]]
+=== UI-144 — The checks for the browser code are less strict than the rules say
+
+* Severity: INFO | Category: tooling | Evidence: source
+* Location: `nifi-cuioss-ui/package.json:8`, `:15`; `nifi-cuioss-ui/eslint.config.js:42-46`, `:55`; `nifi-cuioss-ui/pom.xml:251`
+
+* Warnings of the linter never fail the build, and some rules only warn.
+* The script `test:ci` treats an empty test run as a success (`--passWithNoTests`). Nothing uses it, so it can be deleted.
+* The linter allows Node.js names in browser code.
+* `AGENTS.md` names Prettier for all JavaScript. This module does not have it, and in `e-2-e-playwright` no build step runs it.
+* The build uses `npm install`, which can change the lock file, instead of `npm ci`.
+
+[[_ui_145]]
+=== UI-145 — Comments and Javadoc that do not match the code
+
+* Severity: INFO | Category: documentation | Evidence: source
+* Location: `api.js:303`, `:349`, `:353`; `utils.js:1185`; `rest-endpoint-config.js:557-578`; JWKS `:59`, `:163`, `:298`
+
+* NiFi rejects a change of the properties of a running processor with 400, not with 409.
+* An already stopped processor is not restarted after a change.
+* `component.status` does not exist, so the first half of the condition is never true.
+* The dialog is not a "native <dialog>".
+* The description of `saveManagementEndpoint` stands above another function (`rest-endpoint-config.js:557-578`).
+* The key source servlet does not use Token-Sheriff and `HttpJwksLoader`; it reads the JSON itself.
+* The Javadoc says that the single name lookup prevents DNS rebinding. The comment in the same file correctly says that the risk is reduced, not removed.
+
+[[_ui_146]]
+=== UI-146 — Smaller points
+
+* Severity: INFO | Category: various | Evidence: source
+* Location: `utils.js:877-885`, `:1016-1020`; `api.js:52-88`; `chip-input.js:273-280`; `app.js:119-152`; JVS `:142-178`, `:243`, `:264`; `SecurityHeadersFilter.java:48-51`
+
+Browser part:
+
+* The address check rejects IPv6 addresses, which the server accepts.
+* A failed request for the proxy prefix is remembered until the page is reloaded.
+* Text in an input with suggestions is lost if it is not confirmed with Enter. Methods that the input does not know, such as `TRACE`, disappear from the route with the next save.
+* Opening another row discards unsaved changes without a question.
+* The tabs are filled one after the other. If the first request hangs, the others stay empty for more than a minute.
+* Values that contain `$&` are displayed wrongly, because they are used as a replacement pattern.
+* The Endpoint Tester accepts a token with the word "Bearer" in front, the token check does not and calls it invalid. The tester also expects exactly this spelling: `bearer eyJ...` is sent as `Bearer bearer eyJ...` and refused (`endpoint-tester.js:267-271`, `token-verifier.js:47-56`).
+* The head with the name field is written once for issuers and again for routes, almost line by line (`issuer-config.js:235-262`, `rest-endpoint-config.js:987-1010`). The area for errors and the buttons even stand in four places (`issuer-config.js:296-310`, `:579-608`, `rest-endpoint-config.js:497-546`, `:1446-1476`).
+
+Servlets:
+
+* If NiFi denies access to a component, the servlets answer with 500 and Jetty's error page instead of 403 (executed). The page names the Java class `AccessDeniedException`, but reveals no data.
+* If a request inside a NiFi cluster fails, the token check answers with 500 and an error page. The other servlets handle this exception (`JwtVerificationServlet.java:243-262`).
+* The token check keeps its validator as long as the properties of the service are unchanged. Changes in the configuration file or the environment are noticed only after a restart or a change of the service.
+* The three servlets that read a body each have their own code for it and for error answers, and the copies already differ: a field of the wrong type gets 400 from two of them and an error page with 500 from GPS (UI-120). The rule for the header with the component ID is shared (`ProcessorIdHeaderValidator`), but in GPS the code around it stands there four times (`:202-210`, `:329-337`, `:588-596`, `:666-674`).
+* Two places catch `RuntimeException`, which the project rules forbid.
+* The security policy lacks `base-uri` and `form-action`, and answers with tokens lack `Cache-Control: no-store`.
+
+== Verified and correct
+
+* *Access:* all servlets are behind NiFi's own login and CSRF protection. The gateway servlets, the token check and the component information ask NiFi for every request whether the user may read the component. The three endpoints of the key source test do not (<<_ui_147,UI-147>>), and neither does the endpoint that returns the prefix of the proxy, on purpose.
+* *Requests to identity providers:* the list of allowed hosts starts empty and denies everything by default. Redirects are not followed. The status of a failed discovery is hidden on purpose, the one of a failed token request is not (xref:documentation-review.adoc#_doc_130[DOC-130]).
+* *Private addresses:* the key source test blocks them, unless the service allows them, and checks the address again after the request. Loopback, private, link-local, shared (`100.64.0.0/10`) and benchmark addresses (`198.18.0.0/15`), `0.0.0.0` and the usual address of cloud metadata services (`169.254.169.254`) were tried, and all were refused.
+* *Log entries:* the servlets clean addresses, paths and form fields of line breaks and control characters at the levels WARN and ERROR. Three things are not cleaned: the issuer of a token in the token check, which the library logs itself (xref:code-review-jwt-core.adoc#_core_105[CORE-105]), the debug entries of the key source test (xref:documentation-review.adoc#_doc_130[DOC-130]), and two processor properties that should be numbers but are not (GPS `:903`, `:1089`).
+* *Login data:* NiFi's login cookie and the `Authorization` header are forwarded only to NiFi itself.
+* *Output:* messages, dialogs, lists and schema values are escaped or set through the DOM. There is no `eval`, no browser storage and no inline script. The security policy allows only scripts from the same server.
+* *Token check:* the result comes only from the server. The decoded content is marked as not verified.
+* *Translations:* 378 texts in the dictionaries, the same keys in both languages, and no key that the code uses is missing. For texts outside the dictionaries see UI-142.
+* *Contract between editor and gateway:* the property names of routes and management endpoints match, and so does the format of the `/config` answer. What it says can differ from what the gateway does (UI-149).
+* *Unknown authentication mode:* a typing error in a route falls back to requiring a token.
+* *Requests of the browser part* have a timeout that also covers reading the answer. The only exception is the request for the prefix of the proxy (`api.js:70`). For the servlets see UI-120.
+
+== Second review
+
+Two reviewers, who did not know the first review, tried to disprove every finding, the verdict and the list of correct points.
+They also compared the stand-in for NiFi with NiFi's source.
+The text above is the corrected version.
+
+[cols="3,1"]
+|===
+| Result | Findings
+
+| Confirmed as written | 22
+| Confirmed, text corrected | 19
+| Severity raised (UI-119, UI-127, UI-128, UI-148) | 4
+| Severity lowered (UI-109, UI-114, UI-131) | 3
+| Refuted | 0
+| Added later and checked separately (UI-149) | 1
+|===
+
+The most important corrections:
+
+* UI-119 was described as a gap that leads to other ports of the gateway. In fact a user who may only view the processor can reach every service on the loopback address of the NiFi host.
+* The recommendation in UI-104 would have taken the gateway down, because it refuses empty values.
+* An expired session does not look like an empty configuration, as UI-111 had said. A missing right does.
+* A large upload does not delay the stop of the gateway (UI-106). Two other causes do, and a second save then reports success while the gateway stays stopped.
+* One more help text is wrong: an empty list does not mean "all methods" (UI-112).
+* In the list of correct points, the sentences on timeouts and on log entries were too general.
+
+The security review that followed repeated the test for UI-127 and showed how serious the effect is, which raised the severity.
+It also proved UI-116 with a test and added the exception for private addresses to UI-147.
+
+No running NiFi, no real browser and no cluster was used.
+How often the race conditions in UI-106, UI-127, UI-133 and UI-135 happen in practice was not measured.

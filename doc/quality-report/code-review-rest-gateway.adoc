@@ -1,0 +1,854 @@
+= Code Review: REST Gateway
+:toc: left
+:toclevels: 2
+
+Scope: the production code of `nifi-cuioss-rest-processors`, reviewed at commit `35bcb05`.
+How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+
+Short names used below, all under `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest/`: *RGP* is `RestApiGatewayProcessor`, *GRH* is `handler/GatewayRequestHandler`, *Routes* is `config/RouteConfigurationParser`.
+
+== Verdict
+
+The request path is built carefully.
+A client must authenticate before the gateway reads the body or reveals the allowed methods, bodies are limited in size, forwarded headers are ignored unless the operator allows them, and a wrong `auth-mode` on a route falls back to requiring a token.
+
+These areas need work:
+
+* A request can be answered with `202 Accepted` and then disappear (GW-101, GW-107).
+* Several mistakes in the route settings weaken the protection without any message (GW-103, GW-104).
+* Local requests pass without a token and without the required roles, also when they come through a proxy on the same host (GW-105, GW-106).
+* Clients can write their own text into the log (<<_gw_135,GW-135>>).
+* The JSON Schema check can be bypassed (GW-102), and ordinary query values are refused or changed (<<_gw_129,GW-129>>).
+* A few requests are enough to keep the server busy or to stop it: with special JSON bodies (GW-108, GW-109), with slow connections (<<_gw_130,GW-130>>), or by filling the connection of one route (<<_gw_134,GW-134>>).
+
+== Major findings
+
+[[_gw_101]]
+=== GW-101 — A new route loses every accepted request until its relationship is connected
+
+* Severity: MAJOR | Category: correctness, data loss | Evidence: executed (missing relationship), source (loss)
+* Location: RGP `:191-203`, `:491`, `:585-604`; `nifi-cuioss-ui/src/main/webapp/js/api.js:351-394`; `doc/guides/QuickStart.adoc:152-162`
+
+The relationship of a route is created when the processor starts, not when the route is configured.
+For routes that are set as processor properties, NiFi shows only `failure` before the first start.
+The relationship can neither be connected nor reported as missing, and the processor counts as valid.
+(Routes from the configuration file are visible earlier.)
+
+After the start the relationship exists but leads nowhere.
+From then on this happens to every request on the new route:
+
+. The client gets `202 Accepted`, or `200` for GET and DELETE.
+. `onTrigger` takes the request from the queue and transfers the FlowFile.
+. NiFi refuses the transfer with an `IllegalArgumentException` ("Relationship ... is not known").
+. The handler at RGP `:589` does not catch this type. NiFi rolls back the FlowFile, but the request has already left the queue.
+. NiFi treats the exception as a fault and pauses the whole processor, by default for 30 seconds (`ConnectableTask.java:290-294`).
+
+The request is gone.
+NiFi shows the error in the log and at the processor, but it names only the relationship, not the request.
+A tracked request keeps the status `ACCEPTED`.
+During the pause no other route is served either: the queue takes 50 requests, then all routes answer with 503.
+So a single new route without a connection can stop the whole gateway.
+
+This is not rated CRITICAL, although data is lost, because only a route that was never connected is affected, and every loss is reported as an error in NiFi.
+
+The configuration UI leads straight into this: when a route is saved on a running gateway, it stops the processor, writes the route and starts it again.
+The Quick Start asks the user to connect the relationships before starting the processor, which is impossible for such a route.
+
+*Recommendation:* derive the relationships from the properties in `onPropertyModified`, so that NiFi demands a connection before the start.
+Do this together with xref:code-review-ui.adoc#_ui_102[UI-102]; otherwise a route that is saved in the UI keeps the gateway down without a message.
+In addition, catch the exception and transfer the complete FlowFile to `failure`; the present handler would replace it by an empty one (GW-121).
+
+The recommendation also solves the opposite case.
+A route that was removed keeps its relationship until the next start (executed).
+If its connection is deleted as well, NiFi calls the processor invalid because of a relationship that belongs to no route, and refuses exactly the start that would remove it.
+
+[[_gw_102]]
+=== GW-102 — The JSON Schema check ignores everything after the first JSON value
+
+* Severity: MAJOR | Category: security (validation bypass) | Evidence: executed
+* Location: `validation/JsonSchemaValidator.java:107-117`
+
+The library `json-schema` reads one JSON value and does not check whether more text follows.
+The gateway forwards the complete body.
+
+[cols="2,2", options="header"]
+|===
+|Body sent to a route that requires `valid` and forbids other fields |Result
+
+|`{"evil":2}` |422, as expected
+|`{"valid":1}{"evil":2}` |*202, the full body is in the FlowFile*
+|`{"valid":1} garbage` |no violation reported
+|===
+
+*Consequence:* a client can place any content behind a valid value.
+Whether this does harm depends on the next component: processors that read JSON lines or several values per file will process the second, unchecked record.
+
+*Recommendation:* read the body with `JsonParser`: `next()`, `getValue()`, and then `hasNext()`, which fails if more text follows.
+Hand the parsed value to the validator.
+`JsonReader.readValue()` is not enough, because it ignores the rest as well (executed).
+GW-111 describes one check that solves this finding, GW-108 and GW-111 together.
+
+[[_gw_103]]
+=== GW-103 — If two `{placeholder}` routes match the same path, their names decide whether a token is required
+
+* Severity: MAJOR | Category: security, ambiguity | Evidence: executed
+* Location: GRH `:72-77`, `:208-220`, `:352-357`; `nifi-cuioss-common/.../jwt/util/DynamicPropertyGroupParser.java:69`
+
+For placeholder routes the first match wins, and the order comes from a `HashMap` over the route names.
+The Javadoc speaks of "registration order", but the operator has no influence on it.
+
+Test: an anonymous route `/api/{page}` and a route `/api/{resource}` with `bearer`, called without a token.
+
+[cols="1,1,1", options="header"]
+|===
+|Name of the anonymous route |Name of the protected route |Answer
+
+|`open` |`secured` |401
+|`docs` |`internal` |401
+|`public` |`admin` |*200*
+|`list` |`users` |*200*
+|===
+
+Renaming a route or adding another one can therefore open a protected path.
+In a test, eleven additional routes changed the order of 11 of 435 pairs of names.
+Neither the log nor the documentation mentions this case.
+
+*Recommendation:* refuse to start when two placeholder routes can match the same path, or define an order that prefers the stricter route, and document it.
+
+[[_gw_104]]
+=== GW-104 — Misspelled or empty access rules are dropped without a message
+
+* Severity: MAJOR | Category: security, hidden trap | Evidence: executed
+* Location: Routes `:129-132`, `:201-209`; RGP `:180-189`
+
+[cols="2,3", options="header"]
+|===
+|Setting |Effect
+
+|`restapi.x.required-role=ADMIN` (missing "s") |No role is checked. Every valid token is accepted.
+|`restapi.x.required-roles=,` |No role is checked.
+|`restapi.x.schema-path=…` (instead of `schema`) |The body is not checked against the schema.
+|`restapi.x.enabled=no`, `0`, `off`, or `false` with spaces around it |The route stays active. Only the exact word `false` switches it off.
+|`restapi.x.create-flowfile=no` |FlowFiles are created all the same.
+|`restapi.x.methods=,` |`GET`, `POST`, `PUT` and `DELETE` are allowed.
+|`restapi.x.path=api/orders` |Accepted, but the route never matches.
+|`restapi.x.path=/api/*` |Accepted, but it matches only the literal path `/api/*`, not `/api/orders`.
+|===
+
+The processor accepts every property that starts with `restapi.` and never reports an unknown key.
+The first case is the dangerous one: the configuration looks protected, the route works, and nothing points to the mistake.
+With the real processor, a valid token without any role got 403 with `required-roles=ADMIN` and 200 with `required-role=ADMIN`.
+
+*Recommendation:* validate the keys and values of each route in `customValidate`.
+Report unknown keys, empty lists and values other than `true` or `false` as invalid.
+
+[[_gw_105]]
+=== GW-105 — Behind a proxy on the same host, every remote client counts as local
+
+* Severity: MAJOR | Category: security, hidden trap | Evidence: executed (with a simulated proxy)
+* Location: `handler/RequestUtils.java:53-58`; `RestApiGatewayConstants.java:52`
+
+`/health`, `/metrics`, `/status` and `/attachments` use the default `local-only,bearer`: a connection from the loopback address needs no token.
+A reverse proxy on the same machine, or a sidecar in the same Kubernetes pod, connects from exactly that address.
+
+* If it forwards `/health` or `/metrics`, everybody who reaches the proxy can use them without a token.
+* `/status` and `/attachments` exist only if a cache client is configured, and a client also needs the trace ID of an existing request. With it, the client can add FlowFiles to the flow.
+* The worst case are the operator's own routes with `auth-mode=local-only`: behind such a proxy they are open to everybody.
+
+The setting `trusted-proxies` does not help, because the check looks only at the connection.
+In a test, the connection came from 127.0.0.1, this address was a trusted proxy, and `X-Forwarded-For` named an address outside.
+`/metrics`, `/health` and a `local-only` route with a required role answered 200 without a token.
+The log named the outside address and said "Authentication successful", so the gateway knows that the client is remote, and lets it pass.
+
+Flows in the same NiFi are local as well: whoever may edit any flow can call these routes with `InvokeHTTP`.
+None of the documents warns about this combination.
+
+*Recommendation:* make `bearer` the default for `/attachments` and `/status`.
+The configuration UI does not need them; it does need `/metrics` without a token.
+Treat a request as remote if the resolved client address is not a loopback address, or if a loopback request carries `Forwarded` or `X-Forwarded-*` headers.
+This helps only if the proxy sends them, so describe the case in the section on reverse proxies as well.
+The proxy should forward only the paths that clients need, because a rule that blocks single paths can be passed; see xref:security-review.adoc#_sec_129[SEC-129].
+
+[[_gw_106]]
+=== GW-106 — Required roles are not enforced for local requests without a token
+
+* Severity: MAJOR | Category: security (fails open) | Evidence: executed
+* Location: GRH `:304`, `:410-436`, `:443-454`
+
+Roles and scopes are checked only when there is a token.
+For an endpoint with `local-only` and a required role, a call from the loopback address gives:
+
+[cols="2,1", options="header"]
+|===
+|Request |Answer
+
+|without a token |200
+|with an invalid token |200
+|with a valid token that lacks the role |403
+|===
+
+An operator who adds `required-roles` to `/metrics` or `/attachments` protects it against remote callers only.
+Every program on the same host gets in by leaving out the token, and so does every client behind a proxy on the same host (GW-105).
+The reference says the opposite: the roles are "only checked when auth-mode includes ``bearer``" (`doc/reference/configuration.adoc:208` and seven more places), and the default does include it.
+For routes there is a WARN for the combination of `none` and roles, but not for `local-only` and roles.
+For the management endpoints there is none at all.
+
+Two related points:
+
+* `auth-mode=bearer,none` means "anonymous", again without a WARN, because `none` always wins (`:414-416`).
+* For local requests without a token the log says `AUTH_SUCCESSFUL` (`:308-312`).
+
+*Recommendation:* if roles or scopes are configured, always require a token.
+The metrics page of the UI then needs a token too, because it reads `/metrics` as a local caller.
+
+[[_gw_107]]
+=== GW-107 — `202 Accepted` is sent before the request is stored anywhere
+
+* Severity: MAJOR | Category: data loss | Evidence: executed
+* Location: `handler/ApiRouteHandler.java:171-186`, `:292`; RGP `:685-697`
+
+An accepted request exists only in a queue in memory, by default up to 50 entries.
+When the processor stops, the queue is discarded.
+The gateway even goes on answering 202 after the stop command until its server is closed, because it has no method with `@OnUnscheduled`.
+NiFi's `HandleHttpRequest` closes its server at that moment and answers waiting requests with 503 (`HandleHttpRequest.java:560-598`).
+In the test three requests were answered with 202, the processor was stopped, and no FlowFile was created.
+GET and DELETE are answered with 200 and are lost in the same way.
+
+This also happens when a route or a management endpoint is saved in the configuration UI, which restarts a running gateway, and when NiFi is shut down.
+Without load the queue is short, but not empty: the processor pauses for a second when it finds nothing to do (GW-110), and a request waits that long.
+It fills up exactly when the operator has a reason to stop: when back pressure from the next connection keeps `onTrigger` from running.
+
+The log mentions the number of discarded requests, but only as INFO.
+The entries of tracked requests are deleted, so `/status` answers 404 for an ID that had been accepted (RGP `:704-719`).
+Only one sentence about tracked requests mentions this (`doc/reference/request-tracking-api.adoc:363`).
+
+This is not rated CRITICAL, although data is lost, because it takes a stop at the wrong moment, and at most the requests in the queue are affected.
+
+*Recommendation:* answer after the FlowFile has been committed, as NiFi's own `ListenHTTP` does.
+Fix GW-110 first, otherwise every answer can take a second.
+If that is not wanted, document clearly that 202 is not a promise.
+
+[[_gw_108]]
+=== GW-108 — A number with a large exponent can block a request thread
+
+* Severity: MAJOR | Category: security (denial of service) | Evidence: executed
+* Location: `validation/JsonSchemaValidator.java:109`; library `json-schema` 1.9.1, `Evaluators.java:104`
+
+If a schema uses `multipleOf`, for example `0.01` for prices, the library divides with full precision.
+The body `{"n":1e10000000}` has 16 characters and leads to a calculation with ten million digits.
+`enum`, `const` and `uniqueItems` have the same effect, because the library writes the number out with all its digits before it compares.
+This also happens for a field that is declared as text, because all rules are evaluated even if the type is wrong.
+The size limit of the gateway does not help, and there is no time limit.
+
+[cols="1,1,2,2", options="header"]
+|===
+|Number |Size of the body |CPU time with `multipleOf: 0.01` |CPU time with `enum` (text field)
+
+|`1e100000` |14 bytes |0.04 seconds |0.04 seconds
+|`1e1000000` |15 bytes |1.0 seconds |0.3 seconds
+|`1e2000000` |15 bytes |2.1 seconds |0.7 seconds
+|`1e10000000` |16 bytes |27 seconds |9 seconds
+|===
+
+With only `type`, `minimum` and `maximum` the same bodies take less than a millisecond.
+A client that is allowed to call such a route can occupy all request threads with 200 short requests.
+
+`uniqueItems` has a second problem that has nothing to do with numbers.
+A client can send texts that differ but have the same hash value, and then each one is compared with all the others (`Evaluators.java:391`).
+16,384 such texts (508 KB) took 6.2 seconds, 32,768 (1.08 MB) more than 12 seconds; 100,000 ordinary objects took 0.24 seconds.
+
+*Recommendation:* reject numbers with an exponent above a small limit before the validation (see GW-111), and report the case to the library.
+For `uniqueItems`, limit the number of elements of an array, or replace this rule by one that compares sorted texts.
+A similar problem with `pattern` is described in xref:security-review.adoc#_sec_102[SEC-102].
+
+[[_gw_109]]
+=== GW-109 — A request of 1 MB leads to an error response of 38 MB
+
+* Severity: MAJOR | Category: security (denial of service) | Evidence: executed
+* Location: `handler/ApiRouteHandler.java:193-209`; `handler/ProblemDetail.java:238-252`
+
+The gateway returns every single schema violation.
+An array with 500,000 wrong elements fits into the default limit of 1 MB; the test got a response of 37.9 MB with 500,001 violations.
+The response is built completely in memory, inside the NiFi process that also runs all other flows.
+The log entry is limited to five violations, the response is not.
+Several messages repeat the rejected value in full, in both places (<<_gw_135,GW-135>>).
+
+The larger cost is the time.
+For every violation, `validationError` calls `Json.createObjectBuilder()`, and each of these calls searches the class path for a JSON provider again (`JsonProvider.provider()` in jakarta.json-api 2.1.3).
+
+[cols="1,1,1", options="header"]
+|===
+|Violations |Size of the request |CPU time for building the answer
+
+|1,000 |2 KB |0.1 seconds
+|10,000 |20 KB |0.8 seconds
+|100,000 |200 KB |5.9 seconds
+|===
+
+With 500,000 violations, building the answer allocated 17.5 GB of memory in total.
+Requests of 20 KB are therefore enough to keep a processor core busy.
+
+*Recommendation:* stop after a fixed number of violations, for example 50, and say how many there were.
+Shorten each value in a message.
+Create the builder factory once and reuse it.
+
+[[_gw_129]]
+=== GW-129 — Query values are decoded twice: ordinary values are refused, others are changed, and encoded control characters get through
+
+* Severity: MAJOR | Category: correctness, security | Evidence: executed
+* Location: GRH `:201-204`, `:522-528`; library `cui-http` 3.2, `URLParameterValidationPipeline`, `DecodingStage`
+
+Jetty decodes the query string.
+The gateway then passes the decoded value to a pipeline that expects the encoded form: it first checks the characters allowed in a URL and then decodes a second time.
+
+[cols="2,3", options="header"]
+|===
+|Request |Result
+
+|`?a=hello%20world`, `?a=hello+world` |400 "Invalid character detected"
+|`?a=K%C3%B6ln` (Köln), `?a=%22x%22` |400 "Invalid character detected"
+|`?a=100%25` |400 "Invalid URL encoding detected"
+|`?a=2026-12-25T10:00:00%2B02:00` |Accepted, but the FlowFile contains `2026-12-25T10:00:00 02:00`
+|`?a=C%2B%2B` |Accepted, but the FlowFile contains `C` and two spaces
+|`?a=x%0d%0ay` |400, as expected
+|`?a=x%250d%250ay` |*Accepted, and the attribute contains a real line break*
+|`?a=%3Cb%3E` |400
+|`?a=%253Cb%253E` |*Accepted, and the attribute contains `<b>`*
+|===
+
+*Consequence:* a query value with a space, an umlaut, a quotation mark or a percent sign is refused, unless the client encodes it twice.
+A plus sign is lost without a message, for example in a time zone, an e-mail address or a phone number.
+And the check can be bypassed by encoding a character twice; path traversal and null bytes are still found.
+
+*Why the tests do not catch it:* no test sends a query value with a space or another encoded character and compares the attribute.
+
+*Recommendation:* take the query undecoded from `request.getHttpURI().getQuery()`, split it, and pass the raw value to the pipeline, which decodes it once.
+Then check the result for control characters: for values, the pipeline accepts `%0d%0a`, `%0a` and `%09` and returns a real line break or tab (executed).
+Add tests that compare the attribute with the value the client meant.
+Clients that encode twice today will be refused afterwards; mention this in the release notes.
+
+[[_gw_130]]
+=== GW-130 — 200 clients that send their body slowly stop the gateway
+
+* Severity: MAJOR | Category: security (denial of service) | Evidence: executed
+* Location: GRH `:387`, `:659-663`; `server/JettyServerManager.java:91-94`, `:135-160`
+
+The body is read in the request thread, and the thread waits until the body is complete.
+There are 200 threads (Jetty's default), no limit per client, and no minimum speed.
+Jetty closes a connection only after 30 seconds without any data.
+
+Test: 200 connections announced a body of 10 bytes and sent one.
+From then on, normal requests got no answer.
+One more byte per connection every 5 seconds kept the gateway blocked for the 35 seconds of the test.
+With 190 such connections it still answered within milliseconds.
+
+On a route with a token requirement, a valid token is needed for this, because the gateway authenticates before it reads the body.
+On a route with `auth-mode=none` anybody can do it.
+`/health` and `/metrics` use the same threads, so they stop answering as well.
+
+*Recommendation:* read the body without a waiting thread, with Jetty's `Content.Source.asByteArrayAsync` and the size limit, and go on when it is complete.
+Or let virtual threads handle the requests.
+In a test with either of them, a normal request was answered within milliseconds while 600 slow connections were open.
+
+Both ways remove a limit that exists today by accident: 200 threads hold at most 200 bodies.
+Afterwards every open connection can hold a body of 1 MB, so 1,000 slow clients would fill a heap of 1 GB and stop all of NiFi.
+Therefore also limit how many bodies are read at the same time, with 503 above the limit, and the number of connections (xref:security-review.adoc#_sec_132[SEC-132]).
+
+Two handlers of Jetty look like a simpler solution, but are not enough (both executed):
+
+* `MinimumDataRateHandler` reacts only when data arrives, so a silent client keeps its thread until the idle timeout.
+* `ThreadLimitHandler` counts per address. Behind a proxy, ten slow clients would block everybody, unless it reads the address from a header that the proxy sets.
+
+[[_gw_134]]
+=== GW-134 — A backlog on one route stops all routes
+
+* Severity: MAJOR | Category: availability | Evidence: executed (503 on all routes), source (behavior of NiFi)
+* Location: RGP `:79-86`, `:483-495`; NiFi 2.13.0 `ConnectableTask:207-213`
+
+NiFi calls a processor only while every outgoing connection has room, unless the class says otherwise with `@TriggerWhenAnyDestinationAvailable`.
+The gateway does not.
+If the flow behind one route stands still and its connection is full, by default with 10,000 FlowFiles or 1 GB, `onTrigger` is no longer called.
+All other routes answer with 503 after 50 more requests.
+The connections of `failure` and `attachments` count as well, so a `failure` connection that nobody empties stops the gateway too.
+Anybody who may call an anonymous route can cause this if its flow is slower than the requests.
+
+The error reference explains 503 with "The NiFi flow cannot keep up with incoming requests", but not that one route affects all others.
+
+*Recommendation:* add `@TriggerWhenAnyDestinationAvailable`, give each route its own queue, and take requests only for relationships that `context.getAvailableRelationships()` reports.
+The annotation alone is not enough: with one common queue, a request for the full connection would still be at the front.
+Until then, document the coupling.
+
+[[_gw_135]]
+=== GW-135 — Text from the request body gets into the log, with line breaks and in full length
+
+* Severity: MAJOR | Category: security (CWE-117, CWE-532) | Evidence: executed
+* Location: `handler/ApiRouteHandler.java:193-206`; messages of the library `json-schema` 1.9.1 (`messages.properties:25-27`)
+
+If a body breaks its schema, the gateway writes up to five violations into the log.
+Some messages of the library contain the rejected value as it is, for example `"..." is longer than 3 characters`.
+The pointer in front of the message contains the names of fields, and the client chooses these too.
+Nothing replaces control characters, and nothing shortens the text.
+Schemas with `minLength`, `maxLength`, `pattern` or `additionalProperties` are affected; `enum`, `type` and `required` are not (executed).
+
+[cols="3,3", options="header"]
+|===
+|Value in the body |Entry in the log (`REST-106`)
+
+|a text, or the name of a field, with a line break followed by an invented log entry |the invented entry stands on a line of its own
+|an e-mail address in a field with a `pattern` |contains the e-mail address
+|a text of 1,000,000 characters |one entry with 1,000,090 characters
+|===
+
+*Consequence:* on an anonymous route with a schema, anybody can write forged lines into `nifi-app.log`; on other routes every client with a valid token can.
+Personal data and secrets that a client puts into the wrong field are stored in the log.
+If two rules fail for the same value, it is written twice: a body of 1 MB gave an entry of 2,000,151 characters.
+In the test environment the log may use 3 GB (`integration-testing/src/main/docker/nifi/conf/logback.xml:32-35`), so about 1,500 such requests push out all older entries.
+
+This is the same fault as xref:code-review-jwt-core.adoc#_core_105[CORE-105], in a third place.
+
+*Recommendation:* log only the pointer and the name of the rule, not the value.
+Clean the pointer as well and limit its length, in the same way as for CORE-105.
+
+== Minor findings
+
+[[_gw_110]]
+=== GW-110 — After a pause, a short burst is rejected although the gateway is idle
+
+* Severity: MINOR | Category: availability | Evidence: executed (limit of the queue), source (pause of one second)
+* Location: RGP `:491-495`; `handler/ApiRouteHandler.java:301`
+
+If the queue is empty, `onTrigger` yields, by default for one second.
+During that second nothing empties the queue.
+Of 60 requests sent in this window, 50 were accepted and 10 were answered with 503.
+The response has no `Retry-After` header.
+
+*Recommendation:* wait for the next request with a short `poll` timeout instead of yielding, as NiFi's own `HandleHttpRequest` does, and add `Retry-After`.
+
+[[_gw_111]]
+=== GW-111 — Some valid JSON bodies cause an error 500 instead of 422
+
+* Severity: MINOR | Category: correctness | Evidence: executed
+* Location: `validation/JsonSchemaValidator.java:118-123`
+
+The JSON parser stops at 1000 nested levels and at numbers with more than 1100 characters.
+It reports both with exception types that the handler does not catch.
+The client gets "Internal Server Error" for its own mistake, and the error counter of the gateway rises.
+A schema that refers to itself (`"$ref": "#"`) has the same effect earlier: with a stack of 1 MB, 900 levels ended in a `StackOverflowError`.
+
+*Recommendation:* go through the body once with `JsonParser` before the validation.
+Answer with 422 if it is nested deeper than, for example, 100 levels, contains a very long number or a large exponent, or does not end after the first value.
+In a trial, this one pass refused all bodies of GW-102, GW-108 and GW-111 within milliseconds and accepted the normal ones.
+Do not catch the two exception types around the validation: one of them is a plain `RuntimeException`, so faults of the server would be reported as mistakes of the client.
+
+[[_gw_112]]
+=== GW-112 — Two schemas with the same `$id` replace each other
+
+* Severity: MINOR | Category: correctness, security (fails open) | Evidence: executed
+* Location: `validation/JsonSchemaValidator.java:61-70`
+
+All routes share one registry.
+If two different schemas carry the same `$id`, for example a copy that was changed but not renamed, both routes validate against the one that was registered last.
+The order again comes from a `HashMap`.
+
+In a test, a strict schema and a changed copy that allows additional fields had the same `$id`.
+The route with the strict schema accepted a body with a field that it forbids, and there was no message.
+
+*Recommendation:* use a separate validator for each route, or refuse to start.
+
+[[_gw_113]]
+=== GW-113 — `format` in a schema has no effect
+
+* Severity: MINOR | Category: hidden trap | Evidence: executed
+* Location: `validation/JsonSchemaValidator.java:59-60`
+
+A schema with `"format": "email"` accepts any text, and the same applies to `date-time` and `uuid`.
+The JSON Schema standard permits this, but most users expect a check.
+The library can enforce formats if it is told to.
+The documentation does not mention it.
+
+*Recommendation:* switch the check on and add the library `com.sanctionco.jmail:jmail`; without it, `email` and `ipv4` fail with a `NoClassDefFoundError` (executed).
+Otherwise state clearly that `format` is ignored.
+
+A `pattern` that Java cannot read has no effect either; see xref:security-review.adoc#_sec_110[SEC-110].
+Switching on the check of `format` closes this gap as well: the library then refuses such a schema already while the gateway starts (tested with the same calls that the gateway makes).
+
+[[_gw_114]]
+=== GW-114 — `{name:regex}` can match more than one path segment
+
+* Severity: MINOR | Category: correctness, documentation | Evidence: executed
+* Location: `config/RoutePattern.java:36-41`, `:161`; `doc/architecture/gateway.adoc:31`; `doc/reference/configuration.adoc:512`
+
+The documentation promises a single segment.
+The expression is used as it is, so `/api/files/{id:.+}` also matches `/api/files/a/b/c`.
+A route can therefore receive paths that the operator meant to leave to another route or to a 404.
+
+*Recommendation:* reject a value that contains `/` after matching.
+
+[[_gw_115]]
+=== GW-115 — If `trusted-proxies` is set, a direct client can still forge its logged address
+
+* Severity: MINOR | Category: security (audit trail) | Evidence: executed
+* Location: GRH `:553`; `nifi-cuioss-common/.../jwt/util/ForwardedRequestResolver.java:166-168`
+
+The gateway reads `X-Forwarded-For` without checking whether the connection comes from one of the trusted proxies.
+With `trusted-proxies` set to `10.0.0.0/8`, a request from `127.0.0.1` with `X-Forwarded-For: 203.0.113.9` was recorded with the address `203.0.113.9`.
+The same address goes to the flow as the attribute `http.remote.host` (`handler/ApiRouteHandler.java:170`, RGP `:517`).
+The reference says so openly: the setting is safe only if the gateway cannot be reached directly (`configuration.adoc:428-430`).
+
+The library already offers the stronger variant: `resolve(headers, peer)` ignores the headers unless the connection comes from a trusted proxy (`ForwardedHeaderResolver:297-305`).
+
+*Recommendation:* use that variant if `trusted-proxies` is set.
+Without this condition, setups that only use `trust-all` or the list of context paths would lose their forwarded headers.
+
+[[_gw_116]]
+=== GW-116 — Query strings: errors 500, unchecked names, and lost values
+
+* Severity: MINOR | Category: correctness, security | Evidence: executed
+* Location: GRH `:519-529`
+
+* `?a=%ZZ` and `?a=%C0%AF` are answered with 500 instead of 400.
+This happens before the token is checked, writes an ERROR with a complete stack trace, and raises the counter for faults of the server (GRH `:229-237`), so a stranger can trigger alarms.
+* Only values are checked, not names. `?%0d%0aname=1` is accepted, and the FlowFile gets an attribute whose name contains a line break. An empty name (`?=x`) is accepted as well.
+* Of `?a=1&a=2` only the first value is kept, without a hint in the documentation.
+
+The check of the values itself is described in <<_gw_129,GW-129>>.
+
+*Recommendation:* pass the raw names to the pipeline that the library offers for names (`PipelineFactory.createParameterNamePipeline`).
+The one for values would not help, because it accepts `%0d%0a` (executed).
+Refuse empty names in addition.
+Turn decoding errors into 400; with the fix for <<_gw_129,GW-129>> the pipeline does this itself.
+
+[[_gw_117]]
+=== GW-117 — The `Location` header contains the wrong port behind a usual proxy
+
+* Severity: MINOR | Category: correctness | Evidence: executed
+* Location: `handler/RequestUtils.java:105-117`
+
+With `trust-all=true`, scheme, host and port are taken from the forwarded headers one by one.
+(With the default they are ignored, and the address contains the internal host.)
+If a proxy sends only `X-Forwarded-Proto: https` and `X-Forwarded-Host: api.example.com`, the port comes from the `Host` header of the proxy.
+The result is `https://api.example.com:9443/status/...`, or `https://api.example.com:80/status/...` if the proxy passes on the public host name.
+The client can follow neither address.
+The same happens with the standard header `Forwarded: proto=https;host=api.example.com`.
+The result is correct only if the proxy also sends the port.
+
+*Recommendation:* as soon as the scheme or the host comes from a forwarded header and no port was given, use the default port of the scheme.
+
+[[_gw_118]]
+=== GW-118 — The 401 response explains to the client which check failed
+
+* Severity: MINOR | Category: security (information disclosure) | Evidence: executed (issuer, algorithm, type), source (audience, client ID)
+* Location: GRH `:478-479`
+
+The response contains the complete message of the library.
+Without any valid token, a client learns whether an issuer is configured and which algorithm, type or key ID was refused.
+With a token of the same identity provider for another application, the client also learns the audience or client ID that the gateway expects.
+
+*Recommendation:* answer with a fixed text and keep the details in the log.
+
+[[_gw_119]]
+=== GW-119 — The gateway speaks plain HTTP on all interfaces by default, on a port that suggests HTTPS
+
+* Severity: MINOR | Category: security, hidden trap | Evidence: source
+* Location: `RestApiGatewayConstants.java:59-66`, `:94-111`; RGP `:376-385`
+
+The defaults are port 9443 and host `0.0.0.0`.
+Without an SSL Context Service the gateway uses HTTP, and bearer tokens travel unencrypted.
+There is no WARN, and the log line about the start does not name the protocol.
+
+*Recommendation:* log a WARN when a route expects a token, the connection is not encrypted and the host is not a loopback address.
+
+[[_gw_120]]
+=== GW-120 — Many invalid settings are noticed only at the start, and some never
+
+* Severity: MINOR | Category: robustness | Evidence: executed
+* Location: RGP `:212-238`, `:279-285`
+
+NiFi shows the processor as valid in all these cases:
+
+[cols="3,2", options="header"]
+|===
+|Setting |What happens
+
+|Unknown `auth-mode` of a management endpoint, duplicate path, path `/health`, broken or missing schema, broken placeholder, unknown host |The start fails with an exception.
+|A placeholder name with a hyphen or an underscore, such as `{user-id}` |The start fails. Only letters and digits are allowed (`config/RoutePattern.java:146-150`); the documentation does not mention the rule.
+|Attachment limits on a route without `tracking-mode=attachments` |The route is dropped with a WARN, and the gateway starts without it.
+|`attachments-min-count` above the hard limit, with no maximum set |Accepted, but the minimum can never be reached (`config/RouteConfiguration.java:104`, RGP `:428-433`).
+|No valid route at all, for example because of a misspelled `path` key |The processor runs, but no server is started. The WARN says "route '(none)' has no path".
+|`max-request-size=10MB` or `-5` |The default is used, with a WARN.
+|`attachments-timeout=soon` |The text is written unchecked into the FlowFile attribute, where the flow stumbles over it.
+|`trusted-proxies=not-an-ip` or `10.0.0.0/33` |The start fails with an exception.
+|`attachments-max-count` above the hard limit |The start fails with an exception (RGP `:429-433`).
+|A schema with a `$ref` that leads nowhere, for example because of a misspelled name |The gateway starts. Every body that contains the field is refused with 422 "Resolution of $ref ... failed".
+|===
+
+In none of these cases is a protected route opened.
+The operator, however, sees a green processor that does not answer.
+
+*Recommendation:* run the same checks in `customValidate`.
+
+[[_gw_121]]
+=== GW-121 — A FlowFile on `failure` does not say which request failed
+
+* Severity: MINOR | Category: correctness | Evidence: source
+* Location: RGP `:589-604`
+
+It carries only `error.message`: no route, no trace ID, no body.
+The flow can neither repeat the request nor correct its status, so a tracked request stays on `ACCEPTED` until the cache drops it.
+
+*Recommendation:* set the known attributes first, and set the status to `ERROR`.
+
+[[_gw_122]]
+=== GW-122 — Token counters are counted again after every restart
+
+* Severity: MINOR | Category: correctness (metrics) | Evidence: executed
+* Location: RGP `:313-315`, `:647-655`
+
+At the start the processor forgets which counts it has already published.
+Its own counters also start at zero, but the token counters belong to the controller service and keep their value.
+In the test, 7 validated tokens were shown as 7, then 14, then 21 after two restarts.
+The counters also include tokens that other processors validated with the same service.
+
+*Recommendation:* use the current value of the service as the starting point.
+
+[[_gw_123]]
+=== GW-123 — Attachments are counted per NiFi node and in memory
+
+* Severity: MINOR | Category: correctness | Evidence: executed (full number twice), source (the others)
+* Location: `handler/AttachmentsEndpointHandler.java:43-45`, `:231-245`, `:322-326`
+
+The documentation mentions that a restart may allow a few attachments too many.
+It does not mention the other direction: in a cluster, or after a restart, the minimum may never be reached, although the client has uploaded enough.
+The request then stays in `COLLECTING_ATTACHMENTS`.
+
+Two more effects:
+
+* An upload that comes after the window has closed removes the counter (`:213-222`). If the flow then sets `PROCESSED`, the window is open again, and the full number can be uploaded once more.
+* For all other requests the counter stays in memory until the processor is restarted. The comment calls this bounded, but it grows with the number of requests.
+
+*Recommendation:* keep the count in the status entry, where the necessary atomic update already exists.
+
+[[_gw_124]]
+=== GW-124 — `PROCESSED` is set by the gateway itself and can overwrite a newer status
+
+* Severity: MINOR | Category: correctness, ambiguity | Evidence: executed (overwritten status), source (five collisions)
+* Location: `handler/RequestStatusStore.java:95-157`; `handler/AttachmentsEndpointHandler.java:322-343`; `handler/RequestStatus.java:22-29`
+
+When enough attachments have arrived, the gateway sets the parent to `PROCESSED`, before the flow has processed anything.
+A client that polls the status cannot tell "all files received" from "done".
+
+The update also replaces any status without looking at it.
+The endpoint checks the status at the beginning of the upload; if the flow sets `REJECTED` in the short time until the update, the client finally sees `PROCESSED`.
+The comment at `RequestStatusStore.java:98-101` says that no update can be lost.
+In fact, the update is also given up with a WARN when five attempts in a row collide with other writers (`:120-136`).
+
+The guides describe this automatic `PROCESSED`, but the list of valid transitions in `RequestStatus` does not contain it.
+Because `PROCESSED` keeps the window open, uploads are also accepted after the flow itself has finished and has written this status.
+
+*Recommendation:* introduce a separate status such as `ATTACHMENTS_COMPLETE`, and update only if the expected previous status is still there.
+
+[[_gw_125]]
+=== GW-125 — The time limit for attachments is not enforced by the gateway
+
+* Severity: MINOR | Category: documentation, correctness | Evidence: executed
+* Location: `doc/reference/attachments-api.adoc:118-120`; RGP `:437-439`, `:550-554`
+
+The reference says "after expiry the attachment window closes".
+The gateway only writes the value into a FlowFile attribute.
+As long as the flow does not write another status than `PROCESSED`, uploads are accepted until the entry is dropped.
+Test: the limit was one second, and an upload sent 3.5 seconds after the request was still accepted with 202.
+xref:documentation-review.adoc#_doc_105[DOC-105] rates the false promise as MAJOR, because four places repeat it and the documented setup that is meant to enforce it does not work.
+
+*Recommendation:* compare with `acceptedAt` when an upload arrives, or correct the documentation.
+
+[[_gw_126]]
+=== GW-126 — `/status` says "temporarily unavailable" if a flow writes an incomplete entry
+
+* Severity: MINOR | Category: robustness | Evidence: executed
+* Location: `handler/StatusEndpointHandler.java:109-117`; `handler/RequestStatusEntry.java:181-202`
+
+Flows are expected to write the status entries themselves.
+With NiFi's own cache client, everything that is not a complete status entry leads to 503 "Status store temporarily unavailable", for `/status` and for uploads.
+Examples are text that is not JSON, an unknown status, a missing or differently formatted timestamp, and a number where text is expected.
+The message suggests that waiting helps.
+With a client that reads the value in the calling thread, such as the one for Redis, some of these cases lead to an error 500, because the handler does not catch all exception types.
+
+A trace ID in capital letters is accepted as valid but not found (404).
+
+*Recommendation:* treat optional fields as optional, log which field is wrong, give a damaged entry its own message, and convert the ID to lower case.
+
+[[_gw_127]]
+=== GW-127 — Credentials in headers are filtered by a fixed list of names
+
+* Severity: MINOR | Category: security | Evidence: executed (`X-Amz-Security-Token`, `X-Access-Token`), source (others)
+* Location: GRH `:108-114`
+
+All other headers become FlowFile attributes and are stored in provenance.
+The list has eight names.
+Common headers with tokens are missing, for example `X-Forwarded-Access-Token`, `X-Auth-Request-Access-Token`, `X-Amz-Security-Token` and `Cf-Access-Jwt-Assertion`.
+
+*Recommendation:* turn it around: forward only headers the operator has listed, or make the list extensible.
+
+[[_gw_131]]
+=== GW-131 — Tokens above about 8 KB and headers above 1,024 characters are refused, although the reference promises 16 KB
+
+* Severity: MINOR | Category: correctness, documentation | Evidence: executed
+* Location: `server/JettyServerManager.java:135-160`; GRH `:201-204`, `:541-543`; `doc/reference/configuration.adoc:32-35`
+
+The reference describes `Maximum Token Size` with a default of 16,384 bytes.
+In the gateway neither the default nor any other value above about 8,000 can take effect.
+Jetty accepts at most 8 KB for all header lines together, and the gateway neither raises this limit nor offers a setting.
+A token with 8,100 characters passed, one with 8,200 characters got 431.
+Tokens of this size are common when an identity provider lists many roles or groups.
+
+The token library has a limit of its own that the setting does not change: the content of a token may have at most 8 KB after decoding (`ParserConfig:92`).
+A token of 12,346 bytes was refused for this reason, although the setting allows 16,384.
+This affects the JWT processor as well, where Jetty plays no role.
+
+The answer is an HTML page of Jetty instead of the promised format of RFC 9457, and neither the log nor the metrics mention the request.
+
+Two more limits come from the strict preset of the HTTP library and are not documented:
+
+* A header value above 1,024 characters leads to 400, for example a long `Referer` or `User-Agent`. `Authorization` and `Cookie` are exempt.
+* A header value or a query value with a character outside ASCII leads to 400. A query value may have at most 1,024 characters.
+
+*Recommendation:* derive Jetty's header limit from the maximum token size, or add a property "Request Header Maximum Size", as NiFi's own HTTP processors have it.
+Pass the size to the library as `maxPayloadSize` as well.
+Document all these limits.
+
+[[_gw_132]]
+=== GW-132 — With TLS, a truststore has no effect, and requests with another host name are refused
+
+* Severity: MINOR | Category: security, hidden trap | Evidence: executed
+* Location: `server/JettyServerManager.java:146-154`; `RestApiGatewayConstants.java:94-101`
+
+*Client certificates.* The gateway never asks the client for a certificate.
+If the SSL Context Service has a truststore, nothing says that it is ignored: no property, no WARN, and no sentence in the two places of the documentation that mention HTTPS (`doc/guides/QuickStart.adoc:67-68`, `doc/reference/configuration.adoc:171-173`).
+NiFi's own HTTP processors have a property "Client Authentication".
+In `ListenHTTP`, a truststore even means that a client certificate is required ("The presence of Trust Store properties implies REQUIRED").
+
+*Host name.* Jetty compares the `Host` header with the certificate.
+With a certificate for `localhost`, requests for `api.example.com` and `127.0.0.1` were answered with 400 and an HTML page.
+This happens behind every proxy that passes on the public host name while the gateway has an internal certificate.
+The message does not appear in the log or in the metrics of the gateway.
+NiFi's own HTTP processors check the host name in the same way, so this is not a deviation, but it has to be documented.
+
+*Recommendation:* add a property "Client Authentication" like the one of `ListenHTTP`, or log a WARN when a truststore is configured.
+Document the check of the host name.
+
+[[_gw_133]]
+=== GW-133 — Another spelling of a protected path can reach an anonymous placeholder route
+
+* Severity: MINOR | Category: security, hidden trap | Evidence: executed (gateway), likely (effect on a backend)
+* Location: GRH `:339-359`
+
+Test: `/api/admin` requires a token and a role, `/api/{name}` is anonymous.
+
+[cols="1,2", options="header"]
+|===
+|Path without a token |Answer
+
+|`/api/admin`, `/api/%61dmin`, `/api/./admin` |401, as expected
+|`/api/admin;x=1`, `/api/ADMIN`, `/api/admin%20` |*200 through the anonymous route*
+|===
+
+For the gateway these are different paths, and that is defensible.
+It becomes a problem when the flow passes the path on to another server.
+Many servers remove `;x=1` or ignore upper and lower case, and there the request arrives as `/api/admin`.
+
+*Recommendation:* reject paths with `;`, and add a warning to the documentation of placeholder routes.
+
+[[_gw_136]]
+=== GW-136 — With "Execution: Primary node", the other nodes of a cluster accept requests that are never processed
+
+* Severity: MINOR | Category: data loss | Evidence: source (not tried on a cluster)
+* Location: RGP `:265`, `:385`; NiFi 2.13.0 `ConnectableTask.java:125-127`, `:190-200`
+
+NiFi runs the start methods of a processor on every node, but calls `onTrigger` only on the primary node if the processor is set to run there.
+The gateway starts its server in the start method and never looks at this setting.
+So every other node opens the port as well, accepts up to 50 requests, and answers all further ones with 503.
+The accepted requests stay in memory, and they are lost when the processor stops.
+`/health` says `UP` on all nodes, so a load balancer keeps sending requests there.
+
+NiFi's own HTTP processors close their server when the node is no longer the primary one (`ListenHTTP.java:493`, `:714-724`; `HandleHttpRequest.java:600-602`).
+The default setting, "All nodes", works.
+The finding is rated MINOR because the setting is unusual for a server, and because the many 503 answers show the mistake soon.
+
+*Recommendation:* do it like `ListenHTTP`, or refuse the setting in `customValidate`, and mention it in the documentation.
+
+== Observations
+
+[[_gw_128]]
+=== GW-128 — Smaller points
+
+* Severity: INFO | Category: various | Evidence: executed for the first three and where marked, source for the rest
+
+* The `Server` header reveals the exact version, `Jetty(12.1.15)`, and the body of every error names the project with a link (`type`).
+Besides it an answer carries only length, type and date: no `Strict-Transport-Security`, no `X-Content-Type-Options`, no `Cache-Control`.
+* With `Max Request Body Size` set to the largest integer, every request fails with 500, because the code adds one (GRH `:661`).
+* Repeated keys in a JSON body are accepted; the last one counts. What this means for the schema check is described in xref:security-review.adoc#_sec_110[SEC-110].
+* A route that is switched off still hides a placeholder route that would match the same path (GRH `:274`, `:343-346`).
+* The message about a body that is too large always reports the limit plus one, not the real size (GRH `:390-393`).
+* The method is compared without regard to upper and lower case (GRH `:298`). A request with the method `get` is accepted, and the attribute then contains `get`, so a flow that compares with `GET` does not recognize it (executed).
+* A body with an invalid chunk size is answered with 500 instead of 400 (executed).
+* The strict preset of the HTTP library also defines a maximum of 20 headers and 20 parameters. Nobody checks these numbers (executed), because the gateway does not use the class that would do it, `RequestCollectionValidator`; see xref:security-review.adoc#_sec_132[SEC-132].
+* `/health` answers `UP` as long as Jetty runs, even if no issuer keys could be loaded.
+* `HEAD` is refused with 405, on a route for `GET` (executed) and on `/health` as well (`handler/AbstractManagementHandler.java:44-47`), where monitoring tools like to use it.
+`/metrics` does not evaluate the `Accept` header but searches it for the text `application/json` (`handler/MetricsEndpointHandler.java:85-86`).
+* If a handler fails after it has begun to answer, the outer `catch` writes a second answer into the same response (GRH `:229-238`).
+Nothing checks whether the response has already been sent.
+* `JettyServerManager.stop()` is described as graceful, but no waiting time is set, so running requests are cut off without an answer (`server/JettyServerManager.java:163-171`, executed).
+* A tracked route with `create-flowfile=false` leaves entries that stay `ACCEPTED` forever.
+* `X-Parent-Trace-Id` is stored and returned without any check of its format.
+* Storing the status of a request, putting it into the queue and removing the status again when the queue is full is written twice, almost line by line (`handler/ApiRouteHandler.java:231-306`, `handler/AttachmentsEndpointHandler.java:247-308`).
+A correction has to be made in both places; a comment in the second one refers to the first (`:288`).
+* `customValidate` reads the configuration file anew on every call. NiFi validates a stopped processor every few seconds, so the log messages of the loader repeat.
+`getRelationships` reads the file only once, so a route that is added to the file later gets its relationship only at the next start (executed).
+
+== Verified and correct
+
+* Authentication takes place before the body is read and before the answer about allowed methods.
+* The loopback check uses the address of the connection. No header can make a remote client local. (Behind a proxy on the same host remote clients do count as local, see GW-105.)
+* By default no forwarded header is used. An invalid entry in `trusted-proxies` prevents the start, but NiFi shows the processor as valid (GW-120).
+* An unknown `auth-mode` on a route logs a WARN and requires a token.
+* Two routes with the same path prevent the start.
+* The body is read only up to the limit, also when the client sends no length.
+* A line break that is encoded once is rejected with 400 in query values. For double encoding see <<_gw_129,GW-129>>.
+* Requests that different servers could read differently are refused with 400: two `Host` headers, no `Host` header (only for HTTP/1.1), two different lengths, a length together with chunked encoding, an unknown transfer encoding, and folded header lines (executed).
+* Path traversal, null bytes and encoded slashes or backslashes in the path are refused (executed).
+* TLS 1.0 and 1.1 are refused (executed). This comes from the default settings of Java, not from the gateway.
+* A schema cannot make the gateway load anything from the network.
+* If a token lacks a role or a scope, the answer is 403; for scopes with the header that RFC 6750 asks for. For requests without a token see GW-106.
+* If the queue is full, the tracking entry is removed before the client gets the 503.
+
+== Second review
+
+A second reviewer, who did not know the first review, tried to disprove every finding, the verdict and the list of correct points.
+The text above is the corrected version.
+
+[cols="3,1"]
+|===
+| Result | Findings
+
+| Confirmed as written | 10
+| Confirmed, text corrected | 23
+| Severity raised (GW-134) | 1
+| Refuted | 0
+| Added (GW-135, GW-136) | 2
+|===
+
+The most important corrections:
+
+* Four recommendations were wrong. Those for GW-116 and GW-129 would have let encoded line breaks pass, the one for GW-111 would have hidden faults of the server, and the one for GW-130 would have blocked everybody behind a proxy. All four were replaced after a trial.
+* A new route without a connection does not only lose its own requests, it also pauses all other routes (GW-101).
+* Not only `multipleOf` makes numbers with large exponents expensive, but also `enum`, `const` and `uniqueItems` (GW-108).
+* The reference promises the opposite of what happens with required roles for local requests (GW-106).
+* An invalid entry in `trusted-proxies` was listed as handled correctly. In fact the processor looks valid and does not start (GW-120).
+
+The security review that followed tested the same code once more, at first without knowing this report.
+It confirmed 20 findings with tests of its own (GW-102 to GW-106, GW-108, GW-109, GW-111 to GW-116, GW-123, GW-124, GW-126, GW-129, GW-130, GW-134 and GW-135) and 7 by reading (GW-107, GW-117, GW-119, GW-125, GW-127, GW-131 and GW-136).
+GW-125 was tested later.
+It changed no severity and added details to eleven findings.
+
+No running NiFi and no cluster was used, so the loss in GW-101, the pause of the gateway in GW-134 and the finding GW-136 rest on the source of NiFi.
+Two results of the first review were compared only with the code and the recorded output, not run again: the memory and time figures in GW-109 and two rows of the table in GW-120.

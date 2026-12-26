@@ -1,0 +1,205 @@
+= Quality Report December 2026
+:toc: left
+:toclevels: 2
+
+This directory contains the results of a review of the whole repository: code, tests, build, containers, documentation and security.
+It describes commit `35bcb05` of 25 December 2026 (version 0.9.0-SNAPSHOT, NiFi 2.13.0).
+Later changes are not taken into account.
+
+Nothing was changed for this review.
+Findings end with a recommendation, not with a fix.
+Observations and collections of small points often have none.
+
+== Result in short
+
+*The core is sound.*
+No way was found to make the JWT processor or the gateway accept a forged or unsigned token, or one that expired more than a minute ago.
+Nothing was rated CRITICAL.
+
+*The surroundings are not.*
+The 252 findings have four things in common that matter more than any single one of them:
+
+. *Mistakes in the configuration are not reported.*
+A misspelled access rule (xref:code-review-rest-gateway.adoc#_gw_104[GW-104]), a missing `audience`, which is the setting that says for whom a token was issued (xref:code-review-jwt-core.adoc#_core_104[CORE-104]), or a setting in the wrong file (xref:code-review-jwt-core.adoc#_core_101[CORE-101]) weakens the protection, and nothing says so.
+Where a message is written, only the log file has it: NiFi never shows the warnings of this project (xref:security-review.adoc#_sec_120[SEC-120]).
+. *Success is reported too early.*
+The gateway answers `202 Accepted` before a request is stored (xref:code-review-rest-gateway.adoc#_gw_107[GW-107]).
+The UI shows a green message for changes that take the gateway down (xref:code-review-ui.adoc#_ui_102[UI-102]), and for changes of access rules that did not happen (xref:code-review-ui.adoc#_ui_104[UI-104]).
+. *Important protection has no working test.*
+51 of 53 defects that were built in to look for gaps stayed unnoticed by the unit tests, among them access checks that no longer check anything (xref:test-quality-java.adoc#_tqj_104[TQJ-104]).
+14 others, built in as a control, were all noticed.
+. *The guides describe an older state.*
+Whoever follows the quick start word by word gets a service that cannot be enabled (xref:documentation-review.adoc#_doc_101[DOC-101]).
+
+=== The questions of this review
+
+[cols="2,6"]
+|===
+| Question | Answer
+
+| Is the code correct, also at the edges?
+| The normal path is, and many edges are handled with care.
+But requests can get lost after they were accepted (xref:code-review-rest-gateway.adoc#_gw_101[GW-101], xref:code-review-rest-gateway.adoc#_gw_107[GW-107]), the schema check ignores everything after the first JSON value (xref:code-review-rest-gateway.adoc#_gw_102[GW-102]), and ordinary query values are refused or changed (xref:code-review-rest-gateway.adoc#_gw_129[GW-129]).
+In the UI, one wrong path stops all routes (xref:code-review-ui.adoc#_ui_113[UI-113]), and on the page of the JWT processor the issuer editor saves in a place that nobody reads (xref:code-review-ui.adoc#_ui_101[UI-101]).
+
+| Are there hidden traps, a false feeling of security?
+| Yes, and many of the most serious findings are of this kind.
+The worst: misspelled access rules are dropped silently (xref:code-review-rest-gateway.adoc#_gw_104[GW-104]), without an `audience` a token for any recipient is accepted (xref:code-review-jwt-core.adoc#_core_104[CORE-104]), a role counts no matter which identity provider granted it (xref:security-review.adoc#_sec_101[SEC-101]), the example file lists security settings that have no effect (xref:code-review-jwt-core.adoc#_core_101[CORE-101]), and behind a proxy on the same host every client counts as local (xref:code-review-rest-gateway.adoc#_gw_105[GW-105]).
+
+| Does everything fail safely, as claimed?
+| The check of the token does: no error path lets an invalid token through.
+One exception is intended: where `local-only` is allowed, requests from the same host pass without a token, and also with an invalid one (xref:code-review-rest-gateway.adoc#_gw_106[GW-106]).
+
+The settings do not.
+The xref:security-review.adoc[security review] goes through 50 situations; 30 of them end with less protection than expected.
+Examples: required roles do not count for local requests (xref:code-review-rest-gateway.adoc#_gw_106[GW-106]), two routes such as `/api/{page}` and `/api/{resource}` match the same path, and their names decide which rules apply (xref:code-review-rest-gateway.adoc#_gw_103[GW-103]), an issuer that is switched off with `0`, or with `no` anywhere but in the YAML file, stays trusted (xref:code-review-jwt-core.adoc#_core_109[CORE-109]), and withdrawn keys stay valid when they can no longer be refreshed (xref:code-review-jwt-core.adoc#_core_106[CORE-106], xref:security-review.adoc#_sec_114[SEC-114]).
+In addition, the JWT processor passes on roles that were on the FlowFile before and are not from the token (xref:code-review-jwt-core.adoc#_core_103[CORE-103]).
+
+| Are the tests real tests?
+| Most are: 4 of 50 classes with Java unit tests only produce coverage.
+But several groups of security tests cannot fail.
+Most attack cases would also pass without the checks they are meant for (xref:test-quality-java.adoc#_tqj_101[TQJ-101], xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102]), and the browser tests that send a request to the gateway run while it is down (xref:test-quality-js-e2e-integration.adoc#_tqf_101[TQF-101]).
+
+| Are generators used correctly?
+| Partly.
+Some tests compare the generated values, others never send or compare them (xref:test-quality-java.adoc#_tqj_112[TQJ-112], xref:test-quality-java.adoc#_tqj_113[TQJ-113]).
+Ten classes lack the annotation that makes a failure repeatable, and the value ranges are too small to find rare errors (xref:test-quality-java.adoc#_tqj_113[TQJ-113]).
+
+| Are there always positive and negative tests?
+| No.
+Tables near the end of both test reports show for each class what its tests cover.
+The largest gap: no test proves that the real validator refuses an expired, changed or wrongly signed token (xref:test-quality-java.adoc#_tqj_102[TQJ-102], xref:test-quality-js-e2e-integration.adoc#_tqf_103[TQF-103], xref:test-quality-js-e2e-integration.adoc#_tqf_104[TQF-104]).
+
+| Do parts repeat or contradict each other?
+| The code hardly repeats itself word for word.
+But some rules exist several times and give different results: what counts as a private address (xref:code-review-jwt-core.adoc#_core_114[CORE-114]), and what the settings of a route mean (xref:code-review-ui.adoc#_ui_149[UI-149]).
+In the documents, important facts have several homes, and the copies differ (xref:documentation-review.adoc#_doc_126[DOC-126]).
+
+| Is the documentation well structured and up to date?
+| The split into guides, architecture and reference works, and all links do.
+There is no page on security (xref:documentation-review.adoc#_doc_126[DOC-126]).
+
+The reference names all properties, route settings and error types correctly.
+But it also promises things that do not exist, such as a time limit for attachments (xref:documentation-review.adoc#_doc_105[DOC-105]) and some metrics (xref:documentation-review.adoc#_doc_107[DOC-107]), and whoever updates a status as described stores the client's text as the status (xref:documentation-review.adoc#_doc_103[DOC-103]).
+
+The guides (xref:documentation-review.adoc#_doc_101[DOC-101]) and seven of the ten pictures of the UI (xref:documentation-review.adoc#_doc_111[DOC-111]) show an older state, and eleven of 16 diagrams contain errors (xref:documentation-review.adoc#_doc_125[DOC-125]).
+
+The Javadoc explains difficult code well.
+For the servlets it describes older requests and answers (xref:documentation-review.adoc#_doc_131[DOC-131]), and some security comments claim more than the code does (xref:documentation-review.adoc#_doc_130[DOC-130]).
+|===
+
+=== Where to start
+
+The order is a suggestion.
+It puts a deadline first, then small changes with a large effect.
+
+. *Has a deadline*
+* The test certificate expires on 5 March 2027. After that, no code change can be merged (xref:build-ci-container-review.adoc#_bld_104[BLD-104]).
+. *Small change, large effect*
+* Run no npm in the jobs that hold the keys for publishing (xref:security-review.adoc#_sec_116[SEC-116]). Keep to the order given there, otherwise nothing is published any more.
+* Refuse to start with unknown or empty access rules (xref:code-review-rest-gateway.adoc#_gw_104[GW-104]).
+* Make `audience` mandatory, with an explicit way out for existing setups (xref:code-review-jwt-core.adoc#_core_104[CORE-104]).
+* Remove all `jwt.*` attributes that a FlowFile brings along (xref:code-review-jwt-core.adoc#_core_103[CORE-103]).
+* Clean the messages of the libraries before they are logged, and log no values from the body (xref:code-review-jwt-core.adoc#_core_105[CORE-105], xref:code-review-rest-gateway.adoc#_gw_135[GW-135]).
+* Go through the complete JSON body once before the validation. This solves xref:code-review-rest-gateway.adoc#_gw_102[GW-102], xref:code-review-rest-gateway.adoc#_gw_108[GW-108] and xref:code-review-rest-gateway.adoc#_gw_111[GW-111] together.
+* Save management endpoints without empty values. Today, such a save takes all routes down (xref:code-review-ui.adoc#_ui_103[UI-103]).
+* Bind the ports of the test environment to `127.0.0.1`. Its passwords are published in this repository (xref:build-ci-container-review.adoc#_bld_105[BLD-105]).
+. *Overload and standstill*
+* A single request can block a thread for a long time: through an ordinary `pattern` in a schema (xref:security-review.adoc#_sec_102[SEC-102]), or through a number with a large exponent (xref:code-review-rest-gateway.adoc#_gw_108[GW-108]).
+* An error answer can have 38 MB (xref:code-review-rest-gateway.adoc#_gw_109[GW-109]).
+* Slow clients stop the gateway (xref:code-review-rest-gateway.adoc#_gw_130[GW-130]), and so does a full queue behind one route (xref:code-review-rest-gateway.adoc#_gw_134[GW-134]).
+* One key download that hangs ends all further downloads (xref:security-review.adoc#_sec_114[SEC-114]).
+* The test for key addresses in the UI can block NiFi's web interface (xref:security-review.adoc#_sec_115[SEC-115]).
+* A YAML file with an unexpected shape can keep NiFi from starting (xref:code-review-jwt-core.adoc#_core_108[CORE-108]).
+. *Rights and access rules in the UI*
+* A NiFi user who may only view a processor can send requests that count as local (xref:code-review-ui.adoc#_ui_116[UI-116]), and can reach other services on the NiFi host (xref:code-review-ui.adoc#_ui_119[UI-119]). For the test of key addresses, any NiFi login is enough (xref:code-review-ui.adoc#_ui_147[UI-147]).
+* The UI confirms changes of access rules that did not happen, or brings old rules back (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_128[UI-128], xref:code-review-ui.adoc#_ui_148[UI-148]).
+. *Needs a decision*
+* Should local requests pass without a token by default (xref:code-review-rest-gateway.adoc#_gw_105[GW-105])?
+* When does a request count as accepted (xref:code-review-rest-gateway.adoc#_gw_107[GW-107])?
+* Does a route belong to certain issuers (xref:security-review.adoc#_sec_101[SEC-101])?
+* How should the UI save and restart (xref:code-review-ui.adoc#_ui_102[UI-102], xref:code-review-ui.adoc#_ui_106[UI-106], xref:code-review-ui.adoc#_ui_115[UI-115])?
+. *Before larger changes*
+* Make sure that the documented test commands build the present code (xref:build-ci-container-review.adoc#_bld_101[BLD-101], xref:build-ci-container-review.adoc#_bld_102[BLD-102], xref:build-ci-container-review.adoc#_bld_103[BLD-103]). Otherwise a repair is "proven" with old code.
+* Repair the tests that cannot fail (xref:test-quality-java.adoc#_tqj_101[TQJ-101], xref:test-quality-java.adoc#_tqj_103[TQJ-103], xref:test-quality-js-e2e-integration.adoc#_tqf_101[TQF-101], xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102]), and add tests with real tokens (xref:test-quality-java.adoc#_tqj_102[TQJ-102]). Without them, nobody notices if a repair breaks something else.
+. *For users*
+* Correct the quick start (xref:documentation-review.adoc#_doc_101[DOC-101]), and the place where the page of the JWT processor saves issuers (xref:code-review-ui.adoc#_ui_101[UI-101]).
+* Say in the documentation that an update replaces both NAR files, the packages that NiFi loads. Otherwise the old token library stays in use (xref:build-ci-container-review.adoc#_bld_106[BLD-106]).
+
+== Reports
+
+[cols="4,6,1,1,1,1"]
+|===
+| Report | Covers | MAJOR | MINOR | INFO | Total
+
+| xref:code-review-jwt-core.adoc[JWT core] | `nifi-cuioss-api`, `nifi-cuioss-common`, `nifi-cuioss-processors` | 7 | 12 | 2 | 21
+| xref:code-review-rest-gateway.adoc[REST gateway] | `nifi-cuioss-rest-processors` | 13 | 22 | 1 | 36
+| xref:code-review-ui.adoc[User interface] | `nifi-cuioss-ui`, servlets and JavaScript | 19 | 26 | 4 | 49
+| xref:build-ci-container-review.adoc[Build, CI and containers] | Maven, npm, NAR files, workflows, Docker test environment | 6 | 19 | 5 | 30
+| xref:test-quality-java.adoc[Java test quality] | unit tests of the Java modules | 4 | 13 | 1 | 18
+| xref:test-quality-js-e2e-integration.adoc[JavaScript, browser and integration test quality] | Jest, Playwright, `integration-testing` | 11 | 11 | 3 | 25
+| xref:documentation-review.adoc[Documentation] | all AsciiDoc files, diagrams, pictures and Javadoc | 7 | 27 | 6 | 40
+| xref:security-review.adoc[Security review] | the whole system, at each place where data comes from somebody less trusted | 5 | 24 | 4 | 33
+| *Total* | | *72* | *154* | *26* | *252*
+|===
+
+xref:follow-up-august-2026.adoc[What became of the August findings] shows the state of all 119 findings of the review of 15 August 2026.
+
+== How to read the reports
+
+*Severity*
+
+* *CRITICAL*: without special conditions, somebody can pass the access checks, take over the server or read secrets; or data is lost in normal operation with the default setup.
+* *MAJOR*: wrong behavior or a security gap in a realistic setup, or a false statement that makes people rely on protection that is missing.
+For tests: behavior that matters for security can break without a red test, or a test claims to protect something and does not.
+* *MINOR*: limited effect, unusual conditions, or a fault that is noticed quickly.
+* *INFO*: an observation; nothing has to happen.
+
+*Evidence*
+
+* *executed*: shown by a run, for example by a test in a scratch copy, a changed line of code or a command.
+* *source*: follows from reading the code, including the source of the libraries in the versions used here.
+* *likely*: one link of the chain could not be proven; the text says which one.
+
+*IDs* start with the area: CORE, GW (gateway), UI, BLD (build), TQJ (Java tests), TQF (JavaScript, browser and integration tests), DOC and SEC (security review).
+They are stable, but not always in order, because every finding stands in the section of its severity.
+A missing number belongs to a finding that was withdrawn after the second review.
+Some defects appear twice, once as a defect of the code or the tests and once as a wrong or missing statement in the documents, for example xref:code-review-rest-gateway.adoc#_gw_105[GW-105] and xref:documentation-review.adoc#_doc_104[DOC-104], xref:code-review-jwt-core.adoc#_core_104[CORE-104] and xref:documentation-review.adoc#_doc_106[DOC-106], xref:code-review-ui.adoc#_ui_101[UI-101] and xref:documentation-review.adoc#_doc_102[DOC-102], xref:code-review-rest-gateway.adoc#_gw_119[GW-119] and xref:documentation-review.adoc#_doc_109[DOC-109], xref:code-review-rest-gateway.adoc#_gw_123[GW-123] and xref:documentation-review.adoc#_doc_120[DOC-120], or xref:test-quality-js-e2e-integration.adoc#_tqf_107[TQF-107], xref:code-review-rest-gateway.adoc#_gw_125[GW-125] and xref:documentation-review.adoc#_doc_105[DOC-105].
+
+*Places* are given as `file:line` for commit `35bcb05`.
+Each report explains its short names for long class names at the beginning.
+
+== How the review was done
+
+. *Reading.* All main code, all tests, the build and container files, the workflows and all documents were read, area by area.
+Where behavior depends on a library or on NiFi, the source of exactly the version used here was read as well.
+. *Trying.* Small tests of the reviewers ran against the real classes in scratch copies outside this repository.
+Their results are marked as "executed".
+. *Testing the tests.* 53 defects were built into a scratch copy to look for gaps, and the unchanged tests ran against them.
+14 more, which good tests should find, served as a control; all of them were noticed.
+. *Second review.* Reviewers who did not know the first review tried to disprove every finding, the verdicts and the lists of correct points, and repeated the important runs.
+Of 217 findings they confirmed 80 as written and 122 with corrections of the text.
+14 got another severity, 9 of them a higher one, one was refuted and removed, and two were added.
+One more finding, xref:code-review-ui.adoc#_ui_149[UI-149], came later and was checked separately.
+Each report says at its end what was changed.
+. *Security review.* It started after the first reports, with a threat model.
+The first pass gave 13 findings.
+Four further reviewers then looked for weaknesses, each at one place where data comes from somebody less trusted, before they read the reports.
+They added 20 findings and corrected others.
+Two more reviewers, who knew nothing of all this, then tried to disprove the security report.
+They confirmed all 33 findings, 22 of them with corrections of the text, and found one situation that was marked as closed although it is open.
+. *Checking the texts.* A script checked that every cited file and line exists, and the second reviewers compared the lines with the statements.
+Then one more reviewer checked this page and everything that had been added until then.
+Three of 49 statements on this page were wrong and 14 inexact; all of them are corrected.
+. *Testing what had only been read.* After that, more findings that rested on reading were tested, without a running NiFi.
+All of them held except one: xref:test-quality-js-e2e-integration.adoc#_tqf_115[TQF-115] said too much and was corrected.
+73 findings still rest on reading only, as their evidence line shows.
+Two more reviewers checked these additions: of 97 passages, 79 held as written, 17 were made more exact, and one was wrong and is corrected.
+Only the note on the publishing step in xref:build-ci-container-review.adoc#_bld_130[BLD-130] came later.
+
+=== Limits
+
+* The integration tests and browser tests were not run; statements about them come from the source and from the logs of build runs of 24 to 26 December 2026.
+* No real browser and no running NiFi was used. Stand-ins followed the NiFi source.
+* Load, endurance and cluster behavior were not measured.
+* SonarCloud results were not evaluated, and no scanner for secrets or containers was run.
