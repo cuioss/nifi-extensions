@@ -131,6 +131,9 @@
         <!-- The cuioss BOM version, imported below. A literal because this project's parent is
              org.apache.nifi:nifi-extension-bundles - there is no cuioss ancestor to inherit from. -->
         <version.cui.parent>2.2.1</version.cui.parent>
+        <!-- Held at the last line for Java 21, which this project supports: cui-http 3.3, which cui-java-bom
+             manages, is compiled for Java 25. Goes when the project moves to Java 25. -->
+        <version.cui-http>3.2</version.cui-http>
         <version.token-sheriff>0.9.10</version.token-sheriff>
         <version.jjwt>0.13.0</version.jjwt>
         <!-- Stays local: cui-java-bom manages jspecify at compile scope, which would bundle it
@@ -146,6 +149,19 @@
                 <artifactId>jspecify</artifactId>
                 <version>${version.jspecify}</version>
                 <scope>provided</scope>
+            </dependency>
+            <!-- An entry of its own takes precedence over the version the imported cui-java-bom manages. -->
+            <dependency>
+                <groupId>de.cuioss</groupId>
+                <artifactId>cui-http</artifactId>
+                <version>${version.cui-http}</version>
+            </dependency>
+            <dependency>
+                <groupId>de.cuioss</groupId>
+                <artifactId>cui-http</artifactId>
+                <version>${version.cui-http}</version>
+                <classifier>generators</classifier>
+                <scope>test</scope>
             </dependency>
             <!-- Incoming-->
             <dependency>
