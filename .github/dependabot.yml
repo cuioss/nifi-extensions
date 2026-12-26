@@ -69,6 +69,7 @@ updates:
     directory: "/integration-testing/src/main/docker"
     schedule:
       interval: "weekly"
+    # The docker ecosystem supports default-days only; a semver-*-days key makes Dependabot reject
+    # this whole file.
     cooldown:
       default-days: 1
-      semver-major-days: 7
