@@ -4,6 +4,7 @@
 
 Scope: the production code of `nifi-cuioss-rest-processors`, reviewed at commit `35bcb05`.
 How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+Notes *Since the review* show the state of 27 December 2026.
 
 Short names used below, all under `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest/`: *RGP* is `RestApiGatewayProcessor`, *GRH* is `handler/GatewayRequestHandler`, *Routes* is `config/RouteConfigurationParser`.
 
@@ -293,10 +294,11 @@ Shorten each value in a message.
 Create the builder factory once and reuse it.
 
 [[_gw_129]]
-=== GW-129 — Query values are decoded twice: ordinary values are refused, others are changed, and encoded control characters get through
+=== GW-129 — Query values are decoded twice: ordinary values are refused, others are changed, and encoded control characters get through (partly fixed)
 
 * Severity: MAJOR | Category: correctness, security | Evidence: executed
 * Location: GRH `:201-204`, `:522-528`; library `cui-http` 3.2, `URLParameterValidationPipeline`, `DecodingStage`
+* State: partly fixed on 27 December 2026, see the note *Since the review*
 
 Jetty decodes the query string.
 The gateway then passes the decoded value to a pipeline that expects the encoded form: it first checks the characters allowed in a URL and then decodes a second time.
@@ -326,6 +328,12 @@ And the check can be bypassed by encoding a character twice; path traversal and 
 Then check the result for control characters: for values, the pipeline accepts `%0d%0a`, `%0a` and `%09` and returns a real line break or tab (executed).
 Add tests that compare the attribute with the value the client meant.
 Clients that encode twice today will be refused afterwards; mention this in the release notes.
+
+*Since the review:* this project uses cui-http 3.4 (#759), which refuses line breaks in query values.
+`?a=x%250d%250ay` is now answered with 400 (executed).
+The other lines of the table have not changed: ordinary values are still refused or altered, and `<b>` still gets through if it is encoded twice, as does a tab.
+The recommendation stays the same.
+With the raw value, the pipeline now refuses encoded line breaks by itself, so only the tab still needs a check.
 
 [[_gw_130]]
 === GW-130 — 200 clients that send their body slowly stop the gateway
@@ -517,6 +525,10 @@ The check of the values itself is described in <<_gw_129,GW-129>>.
 The one for values would not help, because it accepts `%0d%0a` (executed).
 Refuse empty names in addition.
 Turn decoding errors into 400; with the fix for <<_gw_129,GW-129>> the pipeline does this itself.
+
+*Since the review:* with cui-http 3.4 (#759), the pipeline for values refuses `%0d%0a` as well (executed).
+It still accepts a tab, so the one for names remains the right choice.
+The gateway still does not check names (executed).
 
 [[_gw_117]]
 === GW-117 — The `Location` header contains the wrong port behind a usual proxy
@@ -716,6 +728,19 @@ Two more limits come from the strict preset of the HTTP library and are not docu
 Pass the size to the library as `maxPayloadSize` as well.
 Document all these limits.
 
+*Since the review:* with cui-http 3.4 (#759), the gateway answers more requests with 400 than before (executed).
+No document mentions these rules either:
+
+* a path with `;`, for example `;jsessionid=1`, or with `..` at the end,
+* a query value with a line break that is encoded twice (<<_gw_129,GW-129>>), with `/..` at the end, or with a `..` before a `;`,
+* the line separator U+2028 in a path, or encoded twice in a query value,
+* a header value with an encoded line break (`%0d` or `%0a`), for example a `Referer` that contains a form field with several lines,
+* a header value that starts with `javascript:` or `vbscript:`.
+
+If `trusted-proxies` is set, there is one more change: with a malformed `Forwarded` header, the gateway now ignores `X-Forwarded-For` as well, and the FlowFile names the address of the connection (executed).
+
+Mention all this in the notes of the next release, because clients that work with 0.8.1 can be affected.
+
 [[_gw_132]]
 === GW-132 — With TLS, a truststore has no effect, and requests with another host name are refused
 
@@ -737,10 +762,11 @@ NiFi's own HTTP processors check the host name in the same way, so this is not a
 Document the check of the host name.
 
 [[_gw_133]]
-=== GW-133 — Another spelling of a protected path can reach an anonymous placeholder route
+=== GW-133 — Another spelling of a protected path can reach an anonymous placeholder route (partly fixed)
 
 * Severity: MINOR | Category: security, hidden trap | Evidence: executed (gateway), likely (effect on a backend)
 * Location: GRH `:339-359`
+* State: partly fixed on 27 December 2026, see the note *Since the review*
 
 Test: `/api/admin` requires a token and a role, `/api/{name}` is anonymous.
 
@@ -757,6 +783,9 @@ It becomes a problem when the flow passes the path on to another server.
 Many servers remove `;x=1` or ignore upper and lower case, and there the request arrives as `/api/admin`.
 
 *Recommendation:* reject paths with `;`, and add a warning to the documentation of placeholder routes.
+
+*Since the review:* with cui-http 3.4 (#759), the gateway answers a path that contains `;` or `%3B` with 400 (executed).
+`/api/ADMIN` and `/api/admin%20` still reach the anonymous route (executed), and the documentation still has no warning.
 
 [[_gw_136]]
 === GW-136 — With "Execution: Primary node", the other nodes of a cluster accept requests that are never processed

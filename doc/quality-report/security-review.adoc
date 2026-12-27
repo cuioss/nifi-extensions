@@ -4,6 +4,7 @@
 
 Scope: the whole repository from an attacker's point of view, at commit `35bcb05`: gateway, token validation, configuration UI, build, release and test environment.
 How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+Notes *Since the review* show the state of 27 December 2026.
 
 This review was done after the other reports and builds on them.
 Four reviewers each took one area: requests from the network, tokens and configuration, the user interface, and the way from the source to a release.
@@ -36,7 +37,7 @@ Eight points deserve attention first:
 * *The configuration UI* confirms changes of access rules that did not happen (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_128[UI-128]) and overwrites rules without a warning (xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_148[UI-148]). Through it, users with few rights can reach other services of the NiFi host (xref:code-review-ui.adoc#_ui_119[UI-119]) and block NiFi's web interface (<<_sec_115,SEC-115>>).
 * *Withdrawn keys:* if the identity provider cannot be reached, or if a single download stops half-way, a stolen key stays valid without limit (xref:code-review-jwt-core.adoc#_core_106[CORE-106], <<_sec_114,SEC-114>>).
 * *The log* is no reliable evidence. Clients can write forged lines into it (xref:code-review-jwt-core.adoc#_core_105[CORE-105], xref:code-review-rest-gateway.adoc#_gw_135[GW-135]) and push out older entries (<<_sec_113,SEC-113>>), it does not say who sent an accepted request (<<_sec_107,SEC-107>>), and NiFi never shows the warnings of this project (<<_sec_120,SEC-120>>).
-* *The release:* the keys for publishing lie next to the build tools (<<_sec_116,SEC-116>>), and no change needs a second person (<<_sec_124,SEC-124>>).
+* *The release:* npm packages run next to the files that are published (<<_sec_116,SEC-116>>), and no change needs a second person (<<_sec_124,SEC-124>>). At the reviewed commit, the keys for publishing lay there as well; this has been fixed since.
 
 == Threat model
 
@@ -93,8 +94,8 @@ Eight points deserve attention first:
 | Rules that disappear with the file (<<_sec_103,SEC-103>>) or get lost when sources are mixed (<<_sec_117,SEC-117>>), settings that are ignored (xref:code-review-jwt-core.adoc#_core_101[CORE-101])
 
 | Source code → release → installation
-| Pinned actions, required checks, integrity hashes, no keys for pull requests from outside
-| Keys for publishing in reach of all build tools (<<_sec_116,SEC-116>>), no second person (<<_sec_124,SEC-124>>), files that operators cannot check (<<_sec_125,SEC-125>>), a token library that can come from the wrong archive (xref:build-ci-container-review.adoc#_bld_106[BLD-106])
+| Pinned actions, required checks, integrity hashes, no keys for pull requests from outside; since the review no keys for publishing next to build tools
+| npm packages next to the files that are published (<<_sec_116,SEC-116>>), no second person (<<_sec_124,SEC-124>>), files that operators cannot check (<<_sec_125,SEC-125>>), a token library that can come from the wrong archive (xref:build-ci-container-review.adoc#_bld_106[BLD-106])
 |===
 
 [[_failures]]
@@ -521,6 +522,10 @@ The first download does not use this executor (`HttpJwksLoader:442`).
 The options that xref:code-review-jwt-core.adoc#_core_102[CORE-102] and xref:code-review-jwt-core.adoc#_core_106[CORE-106] recommend do not help here (executed with all three switched on):
 `initialLoadRetry` starts only after the first download has ended (`HttpJwksLoader:539`), `unknownKidRefreshWindow` starts no download while another one is running (`:893-896`), and `maxStaleness` is checked only at the end of a refresh (`:1648`).
 
+*Since the review:* this project uses cui-http 3.4 (#759), which can limit the time for the complete answer.
+But each call has to ask for it, and token-sheriff 0.9.10, which downloads the keys, calls `getBlocking()` without a limit (`HttpJwksLoader:517`, `:974`, `:1586`, source).
+So the finding is still open, and the next step is a new version of token-sheriff.
+
 [[_sec_115]]
 === SEC-115 — The key source test can block the web interface of NiFi, and any NiFi login is enough
 
@@ -568,10 +573,11 @@ Threads that wait for this lock cannot be interrupted, so the limit of NiFi does
 Load the keys outside the lock, and keep one validator per component.
 
 [[_sec_116]]
-=== SEC-116 — On every push to `main`, the keys for publishing lie in the same step as more than 700 npm packages
+=== SEC-116 — On every push to `main`, the keys for publishing lie in the same step as more than 700 npm packages (partly fixed)
 
 * Severity: MAJOR | Category: supply chain | Evidence: executed (logs of three CI runs) for the snapshot job, source for the release job, likely for the test jobs
 * Location: `.github/project.yml:12-14`; `.github/workflows/maven.yml:32-37`; `pom.xml:742-764`; `nifi-cuioss-ui/pom.xml:229-285`; `e-2-e-playwright/pom.xml:46-78`; shared workflows v0.51.0: `reusable-maven-build.yml:692-702`, `:1301-1306`, `:1455-1475`, `reusable-maven-release.yml:152-164`, `:278-297`, `reusable-maven-integration-tests.yml:220-228`
+* State: partly fixed on 27 December 2026, see the note *Since the review*
 
 After each push to `main`, a job builds the project and publishes a snapshot.
 Building, checking the style and publishing are one single step.
@@ -608,21 +614,43 @@ With them, somebody could publish NAR files, or the library that checks tokens, 
 Good measures make this less likely: pull requests from outside get no keys, actions are pinned, npm packages have hashes, and Dependabot waits one to seven days before it proposes an ordinary update.
 But nothing limits the damage: connections of the build are logged, not blocked.
 
+*Since the review:* publishing takes two jobs, for snapshots and releases as well as for test reports (shared workflows v0.54.1).
+
+* The first job builds with Maven and npm, or runs the tests. It has no key for publishing, and its GitHub token may only read.
+* The second job has the keys. It starts neither Maven nor npm, and it restores no cache. It checks the finished files before it publishes them: a snapshot or a release may contain only modules of this project in the right version, the commits of a release may change only what a release has to change in the POM files, and a test report may contain only ordinary files.
+
+The definitions of the workflows and the logs of commit `591a71f` on `main` show it.
+After the push, 22 jobs ran, and three of them had a key for publishing: the one for the snapshot and the two for the test reports.
+None of the three started Maven or npm.
+The snapshot reached Maven Central with a valid signature.
+This project has had no release since then; cuioss-parent-pom 2.3.0 was released this way on 27 December.
+
+The keys belong to the whole organization, so a single workflow that hands them to a build is enough to lose them.
+All 29 repositories that use the shared workflows have the new version.
+Four other workflows, in TokenSheriff, API-Sheriff, cui-http and plan-marshall, had the key of the release application in the same job as a build. They are repaired as well.
+
+*Still open:* a harmful package can no longer take the keys, but it can still change what this project publishes, in three ways:
+
+. It runs in the job that builds the files.
+. It runs in a normal build job on `main` and changes a cache there, which the publishing build then restores. Such a cache holds Maven itself, its plug-ins, and the libraries that go into the NAR files. The snapshot build of commit `591a71f` restored one that a normal build with npm had stored a minute before.
+. It runs in a test job and changes the test report, which is then published on the web.
+
+In the first two cases, the changed files are signed like all others.
+
 *Recommendation, in this repository:*
 
-* Run no npm in the publishing jobs. The WAR does not need it, because the npm steps only install tools, run tests and check the style. A Maven profile that sets `skip.npm`, `skip.installnodenpm` and `skip.lint`, and becomes active when the environment variable `MAVEN_PASSWORD` exists, covers both jobs.
+* Run no npm in the two jobs that build what is published. This closes the first way. The WAR does not need npm, because the npm steps only install tools, run tests and check the style. A Maven profile that sets `skip.npm`, `skip.installnodenpm` and `skip.lint` is enough, if it becomes active when the property `skipUpload` is `true`: the shared workflows set this property in both jobs.
 First move `skip.lint` from `e-2-e-playwright/pom.xml:25` to the root POM. A property of the module wins over the profile, the lint step would then start without Node.js, and nothing would be published.
-Start a release only from a commit whose normal build is green, because the release job then no longer runs the JavaScript tests.
-* Sign releases only: take the GPG plug-in out of the profile `release-snapshot` (`pom.xml:754-757`) and the two GPG secrets out of `maven.yml:36-37`. Maven Central does not check signatures of snapshots.
-* Set `deploy-reports: false` in the two test workflows and remove the secrets of the release application there. The reports stay available as files of the run for seven days. This also solves xref:build-ci-container-review.adoc#_bld_130[BLD-130].
+This was tried in a copy of commit `591a71f`, with the commands of both jobs and Java 21, but without keys and without uploading. npm did not start, and all 1,487 Java tests passed while the release was prepared. The files for the release contained both NAR files, and those of the snapshot had exactly the same content as the published ones. Only `release:perform`, which runs the same tests a second time, was repeated without them, because one had hung (xref:test-quality-java.adoc#_tqj_115[TQJ-115]).
+* The release then no longer runs the JavaScript tests. So before a release, look for the last run on `main` in which the job `build / build` was not skipped; it must be green. The run of the release commit itself proves nothing: this commit changes only `.github/project.yml`, so the build is skipped, and the run is green all the same (seen at 0.8.1).
+* Set `deploy-reports: false` in the two test workflows. This closes the third way; see also xref:build-ci-container-review.adoc#_bld_130[BLD-130].
 
 *Recommendation, in the shared workflows of the organization:*
 
-* Do not restore `~/.m2` in the snapshot job. Without this step, the profile above closes only one of the two ways.
-* Better still, build the files in a job without secrets, without npm and without a cache that other jobs have written. Sign and upload them in a second job that runs no build tools.
-* Keep the publishing secrets in GitHub environments that only `main` may use: one for releases, which asks a second person, and one for snapshots. A single one would ask for every push to `main`.
-* Create the token of the release application in a job of its own, after the tests.
-* Block unknown connections in the publishing jobs instead of logging them.
+* Restore no cache in the two jobs that build what is published. This closes the second way.
+* Keep the publishing secrets in GitHub environments that only `main` may use: one for releases, which asks a second person (<<_sec_124,SEC-124>>), and one for snapshots. A single one would ask for every push to `main`.
+* Block unknown connections in the publishing jobs. They are still only logged.
+* Sign releases only. Maven Central does not check signatures of snapshots, and the signing key would then be needed much less often.
 
 == Minor findings
 
@@ -801,10 +829,11 @@ Switching to `http://` does not work either (xref:code-review-jwt-core.adoc#_cor
 *Recommendation:* add an optional SSL Context Service to the controller service.
 
 [[_sec_129]]
-=== SEC-129 — The gateway accepts spellings of a path that a proxy in front does not recognize
+=== SEC-129 — The gateway accepts spellings of a path that a proxy in front does not recognize (partly fixed)
 
 * Severity: MINOR | Category: security, two readings of one request | Evidence: executed (gateway), likely (effect behind a proxy)
 * Location: GRH `:242-270`, `:283`, `:339-346`; cui-http 3.2 `DecodingStage.java:302`, `:487-491`
+* State: partly fixed on 27 December 2026, see the note *Since the review*
 
 Before the gateway looks for a route, it rewrites the path.
 It removes `.` and a `..` at the end (elsewhere `..` is refused with 400), and it replaces letters that only look alike by the plain ones, for example a wide `m` (U+FF4D) by the normal one.
@@ -830,6 +859,9 @@ Normal clients send neither dot segments nor such letters.
 In the chapter on reverse proxies, say that a proxy should forward only a list of known paths, because blocking single paths is not enough.
 
 This is the opposite of xref:code-review-rest-gateway.adoc#_gw_133[GW-133]: there the server *behind* the flow reads the path differently.
+
+*Since the review:* with cui-http 3.4 (#759), the gateway refuses a `..` at the end of a path as well: `/metrics/x/..` is answered with 400 (executed).
+It still rewrites the rest: `/metrics` with a wide `m`, `/./metrics` and `/metrics/.` return the content of `/metrics`, and `10²` arrives as `102` (executed).
 
 [[_sec_130]]
 === SEC-130 — A placeholder route also answers to its own template, and then without the path parameter
@@ -1018,6 +1050,9 @@ The problem is that the attribute table of the same document has no warning, and
 Show the safe way, for example parameters in `PutSQL`.
 Use `{name:regex}` in the examples for path parameters; it becomes reliable once xref:code-review-rest-gateway.adoc#_gw_114[GW-114] and <<_sec_130,SEC-130>> are repaired.
 
+*Since the review:* with cui-http 3.4 (#759), a path with `;` is refused, so no semicolon reaches a path parameter any more (executed).
+The other characters still do, and a header still accepts all of them (executed).
+
 [[_sec_110]]
 === SEC-110 — The schema check does not notice duplicate names, misspelled rules, unreadable patterns and a wrong encoding
 
@@ -1200,10 +1235,11 @@ Protect the tags of releases with a rule.
 This works for every way into `main`.
 
 [[_sec_125]]
-=== SEC-125 — An operator cannot check whether a NAR file comes from this project
+=== SEC-125 — An operator cannot check whether a NAR file comes from this project (partly fixed)
 
 * Severity: MINOR | Category: supply chain, documentation | Evidence: executed (releases, tags, Maven Central), source (documents)
 * Location: `README.adoc:62-72`; `pom.xml:765-787`
+* State: partly fixed on 27 December 2026, see the note *Since the review*
 
 A NAR file runs with all rights of NiFi, so its origin matters.
 Maven Central holds a signature and checksums for both files (checked for 0.8.1).
@@ -1222,11 +1258,18 @@ Other usual means are missing:
 
 *Recommendation, in the shared workflows of the organization:* publish the fingerprint in one permanent place, let the release job create a signed statement about the build, and put the short tag on the commit that was built.
 
+*Since the review:* the short tag is repaired.
+From the next release on, it is the only tag, and it is on the commit that was built (shared workflows v0.54.1; tried in a copy of this repository).
+
+The signing key itself needs attention: its public copy expires on 3 February 2027.
+After that, neither releases nor snapshots can be published, until the key has been extended, sent to the key servers again, and renewed in the secret `GPG_PRIVATE_KEY` of the organization.
+
 [[_sec_126]]
-=== SEC-126 — GitHub's vulnerability alerts cannot see four of the nine shipped libraries
+=== SEC-126 — GitHub's vulnerability alerts cannot see four of the nine shipped libraries (partly fixed)
 
 * Severity: MINOR | Category: supply chain, false security | Evidence: executed (export of the dependency list), source (GitHub documentation)
 * Location: `pom.xml:161-175`; settings of the repository
+* State: partly fixed on 27 December 2026, see the note *Since the review*
 
 GitHub can warn about a library only when it knows the version.
 It reads the POM files, but does not resolve versions that come from an imported BOM, or libraries that come with other libraries.
@@ -1256,6 +1299,9 @@ The dependency review of pull requests is built on the same list.
 
 *Recommendation:* switch on "Automatic dependency submission" for Maven in the settings of the repository, or send the resolved list from a job on `main`.
 Check afterwards that all nine libraries are listed with their version.
+
+*Since the review:* `pom.xml` now names the version of cui-http itself, so GitHub's list shows it (3.4).
+dsl-json is still missing there, and SnakeYAML, cui-java-tools and Jetty still have no version (export of 27 December 2026).
 
 [[_sec_127]]
 === SEC-127 — The example flow that three documents point to contains settings nobody should copy
@@ -1449,7 +1495,7 @@ The tests and checks that should notice a loss of protection have gaps of their 
 
 *Supply chain*
 
-* Pull requests from forks and from Dependabot get none of the keys for publishing, and their caches are not used by `main`. The cache of `main` itself is a different matter (<<_sec_116,SEC-116>>).
+* Pull requests from forks and from Dependabot get none of the keys for publishing, and their caches are not used by `main`. Since the review, the jobs with the keys for publishing use no cache at all (<<_sec_116,SEC-116>>).
 * Both NAR files on Maven Central have a signature and checksums (checked for 0.8.1).
 * No published advisory affects the library versions in the archives (26 December 2026). SnakeYAML and Parsson have older entries, all fixed before the versions used here. The project's own `cui-*` and `token-sheriff` libraries were not looked up.
 * The only open alert, for `jjwt-impl`, concerns a library that is used only in tests. A second one, for `parse5` in the test tools, was open at the reviewed commit and was closed on 25 December (#748). <<_sec_126,SEC-126>> limits what a short list says.
@@ -1464,7 +1510,7 @@ The tests and checks that should notice a loss of protection have gaps of their 
 * Memory and long runs under load were not measured.
 * The libraries were read where a finding depends on them, not completely.
 * No scanner for container images or static security analysis was available. The project itself runs SonarCloud, but not CodeQL.
-* The settings of the organization on GitHub were not checked. The keys for publishing are secrets of the organization, so other repositories may be able to use them too.
+* The settings of the organization on GitHub were not checked. The keys for publishing are secrets of the organization, and other repositories use them too (<<_sec_116,SEC-116>>).
 
 == Second review
 

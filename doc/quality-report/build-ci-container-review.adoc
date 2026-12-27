@@ -7,6 +7,7 @@ How to read severity, evidence levels and IDs is explained in xref:README.adoc[t
 
 The workflows call reusable workflows of the organization repository `cuioss/cuioss-organization`.
 They were read in exactly the pinned version (v0.51.0).
+Notes *Since the review* describe v0.54.1, which this repository uses since 27 December 2026.
 The archives were inspected as built from this commit.
 No container was started for this review, so statements about running containers follow from the scripts and the image sources.
 
@@ -16,7 +17,8 @@ Paths that start with `docker/` are relative to `integration-testing/src/main/`.
 
 Against pull requests from outside, the CI pipeline is well protected: every workflow is pinned to a commit, starts with read-only rights and gives them no keys, and three required checks protect `main`, also in the merge queue.
 
-One weak side is what happens after the merge: the keys for publishing lie next to the build tools (xref:security-review.adoc#_sec_116[SEC-116]), and no change needs the approval of a second person (xref:security-review.adoc#_sec_124[SEC-124]).
+One weak side is what happens after the merge: npm packages run next to the files that are published (xref:security-review.adoc#_sec_116[SEC-116]), and no change needs the approval of a second person (xref:security-review.adoc#_sec_124[SEC-124]).
+At the reviewed commit, the keys for publishing lay there as well; this has been fixed since.
 The other one is local work: the documented commands can test or run an old build without a warning, in four different ways.
 Two findings need attention soon: the test certificate expires on 5 March 2027 and then blocks every code change, and the test environment offers its administration ports to the whole network with published passwords.
 
@@ -306,10 +308,11 @@ The second link leads to `nifi-cuioss-nar` only, not to the equally necessary `n
 How an operator can check the origin of a file is a finding of its own; see xref:security-review.adoc#_sec_125[SEC-125].
 
 [[_bld_115]]
-=== BLD-115 — A release counts as successful once the files are uploaded
+=== BLD-115 — A release counts as successful once the files are uploaded (partly fixed)
 
 * Severity: MINOR | Category: release | Evidence: source
 * Location: `pom.xml:418-420`, `.claude/skills/release/SKILL.md:235-243`
+* State: partly fixed on 27 December 2026, see the note *Since the review*
 
 The publishing plugin is configured with `<waitUntil>uploaded</waitUntil>` and returns before the server has validated the bundle; its default would be to wait for the validation.
 The runbook step "Verify the release landed" checks the tag and the GitHub release only.
@@ -318,6 +321,16 @@ The runbook step "Verify the release landed" checks the tag and the GitHub relea
 A rejected bundle has already made a release of a sister project fail, as the comment in `.github/dependabot.yml:18-21` says.
 
 *Recommendation:* wait until `validated` or `published`, and check in the runbook that both NAR files can be downloaded.
+
+*Since the review:* the plugin no longer uploads a release.
+A script of the shared workflows does, and it waits until Maven Central has accepted the files.
+If they are refused, the run fails before the tag and the GitHub release are created.
+This project has had no release since then; cuioss-parent-pom 2.3.0 was published this way on 27 December.
+
+The runbook has not changed: the check of the two NAR files is still missing.
+It should also say what to do when a release fails half-way.
+`docs/Workflows.adoc` in `cuioss/cuioss-organization` explains this under "What a Release Does".
+Above all, "Re-run all jobs" must not be used then, because it deletes the built files and the commits of the release.
 
 [[_bld_116]]
 === BLD-116 — The NAR lacks the license texts of two bundled libraries, and most source files claim to belong to the Apache Software Foundation
@@ -535,8 +548,12 @@ If the integration tests and the end-to-end tests of the same commit publish at 
 This happened on `main` on 26 December with commit `edfca25`, which is newer than the reviewed one but uses the same step: all 206 integration tests had passed, and the run failed anyway.
 Merging is not affected, because the step runs only after a push to `main` or to a tag, or when somebody starts the workflow by hand.
 
-The simplest way out is `deploy-reports: false` in both workflows.
-The reports then stay available as files of the run for seven days, and the test jobs need no token of the release application any more (xref:security-review.adoc#_sec_116[SEC-116]).
+*Since the review:* a job of its own publishes the reports, and the tests run without the token of the release application (xref:security-review.adoc#_sec_116[SEC-116]).
+It still pushes only once, so the run can still turn red.
+But "Re-run failed jobs" now repeats only the publishing, not the tests.
+
+The simplest way out is still `deploy-reports: false` in both workflows.
+The reports then stay available as files of the run for seven days.
 
 == Verified and correct
 
