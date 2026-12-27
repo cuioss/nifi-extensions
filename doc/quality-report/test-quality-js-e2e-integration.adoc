@@ -5,6 +5,7 @@
 Scope: the Jest tests in `nifi-cuioss-ui/src/test/js`, the browser tests in `e-2-e-playwright` and the integration tests in `integration-testing`, reviewed at commit `35bcb05`.
 The Java unit tests are covered in xref:test-quality-java.adoc[the first test report].
 How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+The note *Since the review* in <<_tqf_102,TQF-102>> shows the state of 27 December 2026.
 
 Short names used below: a class ending in `IT` is in `integration-testing/src/test/java/de/cuioss/nifi/integration/`, "spec 06" is `e-2-e-playwright/tests/06-verify-gateway-tabs.spec.js`, a file ending in `.test.js` is in `nifi-cuioss-ui/src/test/js/`, and another JavaScript file without a path is in `nifi-cuioss-ui/src/main/webapp/js/`.
 
@@ -122,6 +123,8 @@ There it was shown by experiment that the path and header checks can be removed 
 Send the attack texts as query values, where Jetty lets them through, and check who refused: the problem document of the gateway with "Request rejected", or the counter `nifi_gateway_http_security_events_total`.
 In a trial the gateway refused 43 of the 44 texts this way.
 As header values it accepts them all, so a header test needs other texts: one that is longer than 1,024 characters and one with a character outside ASCII.
+
+*Since the review:* with cui-http 3.4 (#759), the gateway refuses all 44 texts as query values, and one of them as a header value (executed).
 
 [[_tqf_103]]
 === TQF-103 — The tests for a wrong signature only prove that an unknown issuer is refused

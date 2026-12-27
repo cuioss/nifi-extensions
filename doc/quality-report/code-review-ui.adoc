@@ -4,6 +4,7 @@
 
 Scope: `nifi-cuioss-ui`, that is the servlets under `src/main/java` and the browser part under `src/main/webapp`, reviewed at commit `35bcb05`.
 How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
+The note *Since the review* in <<_ui_121,UI-121>> shows the state of 27 December 2026.
 
 Short names used below:
 
@@ -577,6 +578,8 @@ Refused by the test, but accepted at run time:
 * addresses with a query, for example `https://login.microsoftonline.com/<tenant>/discovery/keys?appid=<id>`, which Entra ID needs for applications with their own signing keys, and IPv6 addresses. The test answers "Invalid URL: Invalid character detected", because it checks the whole address with a rule that is made for the path only.
 
 *Recommendation:* let the test use the same parser and the same settings as the service, and remove "Memory" until it is supported.
+
+*Since the review:* with cui-http 3.4 (#759), the test refuses more sources that the service accepts: addresses with `;`, `%3B`, `%2F` or `%5C` in the path, and key files with `;` in their path (executed with the rule of the test, source for the service).
 
 [[_ui_122]]
 === UI-122 — The token check does not look at roles and scopes, although its answer says so

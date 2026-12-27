@@ -4,7 +4,7 @@
 
 This directory contains the results of a review of the whole repository: code, tests, build, containers, documentation and security.
 It describes commit `35bcb05` of 25 December 2026 (version 0.9.0-SNAPSHOT, NiFi 2.13.0).
-Later changes are not taken into account.
+Later changes are not taken into account, with one exception: the notes *Since the review*, see <<_done,Done since the review>>.
 
 Nothing was changed for this review.
 Findings end with a recommendation, not with a fix.
@@ -88,15 +88,68 @@ The Javadoc explains difficult code well.
 For the servlets it describes older requests and answers (xref:documentation-review.adoc#_doc_131[DOC-131]), and some security comments claim more than the code does (xref:documentation-review.adoc#_doc_130[DOC-130]).
 |===
 
+[[_done]]
+=== Done since the review
+
+State of 27 December 2026, commit `22ccc57`.
+Each finding named here has a note *Since the review*.
+What stands before this note still describes commit `35bcb05`.
+
+Seven findings are partly fixed:
+
+[cols="2,4,4"]
+|===
+| Finding | What is different now | What is still open
+
+| xref:security-review.adoc#_sec_116[SEC-116], MAJOR
+| The job that runs Maven and npm has no key for publishing any more, and the job that has the keys starts neither.
+| npm packages can still change the files that are published.
+
+| xref:code-review-rest-gateway.adoc#_gw_129[GW-129], MAJOR
+| A line break in a query value no longer gets through by being encoded twice.
+| Ordinary values are still refused or changed.
+
+| xref:build-ci-container-review.adoc#_bld_115[BLD-115], MINOR
+| A release waits until Maven Central has accepted the files. The tag and the GitHub release come only after that.
+| The runbook does not check that both NAR files can be downloaded.
+
+| xref:security-review.adoc#_sec_125[SEC-125], MINOR
+| From the next release on, the tag with the version number shows the source that was built.
+| This repository still does not say how to check a download.
+
+| xref:security-review.adoc#_sec_126[SEC-126], MINOR
+| GitHub's alerts know the version of cui-http.
+| They still cannot see three of the nine shipped libraries.
+
+| xref:security-review.adoc#_sec_129[SEC-129], MINOR
+| A path with `..` at the end is refused.
+| Wide letters and `.` are still rewritten, so a request can still pass a rule of the proxy.
+
+| xref:code-review-rest-gateway.adoc#_gw_133[GW-133], MINOR
+| A path with `;` is refused.
+| Upper case or a space at the end still lead to the anonymous route.
+|===
+
+These findings are still open, but something around them has changed:
+
+* xref:security-review.adoc#_sec_114[SEC-114]: cui-http can now limit the time for the complete answer. But token-sheriff, which downloads the keys, does not use this yet.
+* xref:code-review-rest-gateway.adoc#_gw_131[GW-131]: the gateway now refuses some paths, query values and headers that it accepted before. No document mentions this, and it belongs in the notes of the next release.
+* xref:build-ci-container-review.adoc#_bld_130[BLD-130]: logs and reports are still public. But if publishing them fails, this step can now be repeated without running the tests again.
+* xref:security-review.adoc#_sec_109[SEC-109], xref:code-review-rest-gateway.adoc#_gw_116[GW-116], xref:code-review-ui.adoc#_ui_121[UI-121] and xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102]: single statements no longer fit, because cui-http 3.4 refuses more.
+
+Most of this comes from two updates: the shared workflows of the organization in version v0.54.1 (#757), and cui-http 3.4 (#759).
+GitHub knows the version of cui-http since `pom.xml` names it (#752).
+
 === Where to start
 
 The order is a suggestion.
-It puts a deadline first, then small changes with a large effect.
+It puts two deadlines first, then small changes with a large effect.
 
 . *Has a deadline*
+* The key that signs all releases and snapshots expires on 3 February 2027. After that, nothing can be published (xref:security-review.adoc#_sec_125[SEC-125]).
 * The test certificate expires on 5 March 2027. After that, no code change can be merged (xref:build-ci-container-review.adoc#_bld_104[BLD-104]).
 . *Small change, large effect*
-* Run no npm in the jobs that hold the keys for publishing (xref:security-review.adoc#_sec_116[SEC-116]). Keep to the order given there, otherwise nothing is published any more.
+* Run no npm in the jobs that build what is published. A harmful package can no longer take the keys, but it can still change the files. The other steps that close this gap are named in xref:security-review.adoc#_sec_116[SEC-116].
 * Refuse to start with unknown or empty access rules (xref:code-review-rest-gateway.adoc#_gw_104[GW-104]).
 * Make `audience` mandatory, with an explicit way out for existing setups (xref:code-review-jwt-core.adoc#_core_104[CORE-104]).
 * Remove all `jwt.*` attributes that a FlowFile brings along (xref:code-review-jwt-core.adoc#_core_103[CORE-103]).
@@ -142,6 +195,9 @@ It puts a deadline first, then small changes with a large effect.
 | xref:security-review.adoc[Security review] | the whole system, at each place where data comes from somebody less trusted | 5 | 24 | 4 | 33
 | *Total* | | *72* | *154* | *26* | *252*
 |===
+
+The numbers are those of the review.
+Two MAJOR and five MINOR findings are partly fixed by now, see <<_done,Done since the review>>.
 
 xref:follow-up-august-2026.adoc[What became of the August findings] shows the state of all 119 findings of the review of 15 August 2026.
 
@@ -195,11 +251,16 @@ Three of 49 statements on this page were wrong and 14 inexact; all of them are c
 All of them held except one: xref:test-quality-js-e2e-integration.adoc#_tqf_115[TQF-115] said too much and was corrected.
 73 findings still rest on reading only, as their evidence line shows.
 Two more reviewers checked these additions: of 97 passages, 79 held as written, 17 were made more exact, and one was wrong and is corrected.
-Only the note on the publishing step in xref:build-ci-container-review.adoc#_bld_130[BLD-130] came later.
+Only the note on the publishing step in xref:build-ci-container-review.adoc#_bld_130[BLD-130] and the next step came later.
+. *Recording the repairs.* On 27 December 2026, the notes *Since the review* were added, and the texts that no longer fitted were changed.
+They rest on the definitions of the shared workflows, on the sources of cui-http 3.4 and token-sheriff 0.9.10, on GitHub's dependency list, on the logs of the runs on `main` for commit `591a71f` and of the releases 0.8.1 and cuioss-parent-pom 2.3.0, and on trial builds in a scratch copy.
+The requests of the findings on query values and paths were sent to the gateway once more, together with new ones for headers, first with cui-http 3.2 and then with 3.4.
+One more reviewer tried to disprove the new texts, in two rounds: first 54 of 70 statements held, then 137 of 142.
+The others were checked at the source and corrected, and four missing notes were added.
 
 === Limits
 
-* The integration tests and browser tests were not run; statements about them come from the source and from the logs of build runs of 24 to 26 December 2026.
+* The integration tests and browser tests were not run; statements about them come from the source and from the logs of build runs of 24 to 27 December 2026.
 * No real browser and no running NiFi was used. Stand-ins followed the NiFi source.
 * Load, endurance and cluster behavior were not measured.
 * SonarCloud results were not evaluated, and no scanner for secrets or containers was run.
