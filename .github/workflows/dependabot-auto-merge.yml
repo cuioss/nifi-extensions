@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   auto-merge:
-    uses: cuioss/cuioss-organization/.github/workflows/reusable-dependabot-auto-merge.yml@491621c7b1098acd8be4f7b0393984600495b936 # v0.54.0
+    uses: cuioss/cuioss-organization/.github/workflows/reusable-dependabot-auto-merge.yml@7a0807a52678f0f1d56a40897bf1d07cb4cf002e # v0.54.1
     with:
       # The reusable default is 'minor,patch', which left green MAJOR bumps (e.g. #699, #700)
       # unlabelled and therefore never swept. Major bumps are safe to automate here: the
