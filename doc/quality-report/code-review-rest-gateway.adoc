@@ -741,6 +741,45 @@ If `trusted-proxies` is set, there is one more change: with a malformed `Forward
 
 Mention all this in the notes of the next release, because clients that work with 0.8.1 can be affected.
 
+*Most of these rules can be configured in cui-http, and NiFi must offer this configuration as well.*
+Today it does not.
+The gateway always uses the strict preset (GRH `:203-204`), and no property changes that: `rest.gateway.proxy.security-config.preset` applies only to the forwarded headers.
+So an operator cannot allow a request that is refused since the update, even if a client depends on it.
+
+Each of these settings was tried at the gateway, with all others left strict (executed):
+
+[cols="3,3,4", options="header"]
+|===
+|Refused since the update |Setting in `SecurityConfiguration` that allows it |What it means
+
+|`;` or `%3B` in a path
+|`allowPathParameters`
+|`/api/admin;x=1` reaches the anonymous route again (<<_gw_133,GW-133>>).
+
+|Line break in a query value
+|`allowLineBreaksInParameterValues`
+|The attribute contains a real line break.
+
+|`%0d` or `%0a` in a header value
+|`allowEncodedLineBreaksInHeadersAndCookies`
+|The attribute contains the encoded form. Whoever decodes it gets a line break.
+
+|`javascript:` or `vbscript:` at the start of a header value
+|`failOnSuspiciousPatterns`, set to `false`
+|Query values that start with `javascript:`, `vbscript:`, `data:` or `file:` are accepted as well.
+|===
+
+The other new rules are fixed, even in the preset `lenient()`: those for `..`, for U+2028 and for a malformed `Forwarded` header (executed).
+For `%2F` and `%5C` in a path there is a setting as well (`allowEncodedPathSeparators`), but in the gateway it has no effect, because Jetty refuses such a path first (executed).
+
+What NiFi needs:
+
+* A property of the processor for each setting in the table, with the strict value as the default. A choice of presets is not enough: only `lenient()` allows `;`, and it relaxes the other three rules as well.
+* An entry for each property in `doc/reference/configuration.adoc` that names the risk.
+* The same settings in the Endpoint Tester of the UI. It checks the path with the strict preset, too (`GatewayProxyServlet.java:166-167`, `:354`), and would otherwise refuse paths that the gateway then accepts.
+
+The limit of 1,024 characters for header and query values belongs to the same configuration (`maxHeaderValueLength` and `maxParameterValueLength`, executed), so it can get properties in the same way.
+
 [[_gw_132]]
 === GW-132 — With TLS, a truststore has no effect, and requests with another host name are refused
 
