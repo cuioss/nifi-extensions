@@ -301,10 +301,11 @@ If one upload always counts as enough, whatever the minimum says, all 15 tests o
 *Recommendation:* use the pattern "limit, limit plus one" everywhere, and send one chunked request per servlet.
 
 [[_tqj_108]]
-=== TQJ-108 — Listening host, shutdown and key download settings can be ignored without a red test
+=== TQJ-108 — Listening host, shutdown and key download settings can be ignored without a red test (partly fixed)
 
 * Severity: MINOR | Category: tests that cannot fail | Evidence: executed
 * Location: `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/server/JettyServerManagerTest.java:179-210`; `nifi-cuioss-common/src/test/java/de/cuioss/nifi/jwt/config/StandardJwtIssuerConfigServiceTest.java:267-320`; `nifi-cuioss-common/src/test/java/de/cuioss/nifi/jwt/config/IssuerConfigurationParserTest.java:420-525`, `:605-660`
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 * "Should bind to specified host" binds to `127.0.0.1` and then calls `127.0.0.1`.
 A server on all interfaces answers that call too (change 10).
@@ -326,6 +327,11 @@ Enable the service before disabling it.
 Start the gateway through the processor with the listening host `127.0.0.1`, and check that it refuses a connection to `::1`.
 In a trial that started only the server class and not the processor, this check noticed change 10.
 Without IPv6 it can never fail, so it should be skipped visibly on such machines.
+
+*Since the review:* the first point is fixed.
+If the server ignores the listening host, `JettyServerManagerTest` and `RestApiGatewayProcessorTest` fail; if only the processor does not pass it on, the second one fails (executed).
+Without IPv6 these tests are skipped.
+The other points have not changed.
 
 [[_tqj_109]]
 === TQJ-109 — A failing cache, damaged entries and concurrent status updates are not tested
@@ -471,10 +477,11 @@ Several tests also resolve host names such as `example.com`.
 Use a key file instead of an address for the enabled service, and disable it at the end of the test.
 
 [[_tqj_115]]
-=== TQJ-115 — Test servers can be answered by a different program, which causes the known random failures
+=== TQJ-115 — Test servers can be answered by a different program, which causes the known random failures (fixed)
 
 * Severity: MINOR | Category: unstable tests | Evidence: executed (the clash and three traced failures), likely (the cause of the other failures)
 * Location: 20 places with `connector.setPort(0)` in the gateway module; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/EmbeddedServletTestSupport.java:73-77`; `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/handler/GatewayRequestHandlerTest.java:138-168`
+* State: fixed on 28 December 2026, see the note *Since the review*
 
 The tests open a server on a free port of all interfaces and call it through `127.0.0.1`.
 On macOS, such a server can be given a port that another program already holds for `127.0.0.1` alone or for IPv4.
@@ -508,6 +515,12 @@ Linux was not tested.
 Two classes do not create the connector themselves: `RestApiGatewayProcessorTest` needs the property `rest.gateway.listening.host` with the value `127.0.0.1`, and `JettyServerManagerTest` the variant of `start` with a host.
 The retry can then go.
 Give the test clients a timeout as well.
+
+*Since the review:* the test servers of both modules listen on `127.0.0.1`.
+The gateway tests start them with `LoopbackServer`, the UI tests with `EmbeddedServletTestSupport`, and the tests of the processor and of `JettyServerManager` set the listening host.
+In a complete run, 429 servers listened on `127.0.0.1` and one on all interfaces (executed).
+That one belongs to the test of this setting, and it uses a port that no other program holds.
+The retry is gone, and a request without an answer ends after 30 seconds (executed).
 
 [[_tqj_116]]
 === TQJ-116 — Stand-ins describe a NiFi that does not exist

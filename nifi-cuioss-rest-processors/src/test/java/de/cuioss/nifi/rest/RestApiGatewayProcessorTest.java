@@ -29,6 +29,8 @@ import de.cuioss.nifi.jwt.test.TestJwtIssuerConfigService;
 import de.cuioss.nifi.rest.handler.GatewaySecurityEvents;
 import de.cuioss.nifi.rest.handler.HttpRequestContainer;
 import de.cuioss.nifi.rest.handler.RequestStatusStoreTest;
+import de.cuioss.nifi.rest.test.LoopbackServer;
+import de.cuioss.nifi.rest.test.TestHttpClient;
 import de.cuioss.sheriff.token.validation.domain.token.AccessTokenContent;
 import de.cuioss.sheriff.token.validation.exception.TokenValidationException;
 import de.cuioss.sheriff.token.validation.test.TestTokenHolder;
@@ -55,13 +57,13 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -70,6 +72,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 @DisplayName("RestApiGatewayProcessor")
 @EnableTestLogger
@@ -81,7 +84,7 @@ class RestApiGatewayProcessorTest {
     private TestRunner testRunner;
     private TestJwtIssuerConfigService mockConfigService;
     private TestTokenHolder tokenHolder;
-    private HttpClient httpClient;
+    private TestHttpClient httpClient;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -92,6 +95,7 @@ class RestApiGatewayProcessorTest {
         testRunner.enableControllerService(mockConfigService);
 
         testRunner.setProperty(RestApiGatewayConstants.Properties.JWT_ISSUER_CONFIG_SERVICE, CS_ID);
+        testRunner.setProperty(RestApiGatewayConstants.Properties.LISTENING_HOST, LoopbackServer.HOST);
         testRunner.setProperty(RestApiGatewayConstants.Properties.LISTENING_PORT, "0");
         testRunner.setProperty(RestApiGatewayConstants.Properties.REQUEST_QUEUE_SIZE, "50");
         testRunner.setProperty(RestApiGatewayConstants.Properties.MAX_REQUEST_SIZE, "1048576");
@@ -108,7 +112,7 @@ class RestApiGatewayProcessorTest {
         tokenHolder = TestTokenGenerators.accessTokens().next();
         mockConfigService.configureValidToken(tokenHolder.asAccessTokenContent());
 
-        httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        httpClient = new TestHttpClient();
     }
 
     @AfterEach
@@ -131,6 +135,7 @@ class RestApiGatewayProcessorTest {
             runner.addControllerService(CS_ID, configService);
             runner.enableControllerService(configService);
             runner.setProperty(RestApiGatewayConstants.Properties.JWT_ISSUER_CONFIG_SERVICE, CS_ID);
+            runner.setProperty(RestApiGatewayConstants.Properties.LISTENING_HOST, LoopbackServer.HOST);
             runner.setProperty(RestApiGatewayConstants.Properties.LISTENING_PORT, "0");
 
             try {
@@ -264,6 +269,30 @@ class RestApiGatewayProcessorTest {
     @Nested
     @DisplayName("End-to-End Request Processing")
     class EndToEnd {
+
+        @Test
+        @DisplayName("Should listen on the configured host only")
+        void shouldListenOnConfiguredHostOnly() throws Exception {
+            assumeTrue(LoopbackServer.isOtherHostAvailable(),
+                    "Without a second local address, one host cannot be told from all interfaces");
+            testRunner.run(1, false, true);
+            int port = getServerPort();
+
+            for (String host : List.of("[" + LoopbackServer.OTHER_HOST + "]", LoopbackServer.HOST)) {
+                try {
+                    httpClient.send(
+                            HttpRequest.newBuilder(URI.create("http://" + host + ":" + port + "/api/health"))
+                                    .header("Authorization", "Bearer " + tokenHolder.getRawToken())
+                                    .GET().build(),
+                            HttpResponse.BodyHandlers.ofString());
+                } catch (IOException e) {
+                    // Nobody listens there. If a different program answers instead, no FlowFile arrives either.
+                }
+            }
+            testRunner.run(2, false, false);
+
+            testRunner.assertTransferCount("health", 1);
+        }
 
         @Test
         @DisplayName("Should create FlowFile from GET request")
@@ -829,6 +858,7 @@ class RestApiGatewayProcessorTest {
             runner.addControllerService(CS_ID, mockConfigService);
             runner.enableControllerService(mockConfigService);
             runner.setProperty(RestApiGatewayConstants.Properties.JWT_ISSUER_CONFIG_SERVICE, CS_ID);
+            runner.setProperty(RestApiGatewayConstants.Properties.LISTENING_HOST, LoopbackServer.HOST);
             runner.setProperty(RestApiGatewayConstants.Properties.LISTENING_PORT, "0");
             runner.setProperty(RestApiGatewayConstants.Properties.REQUEST_QUEUE_SIZE, "50");
             runner.setProperty(RestApiGatewayConstants.Properties.MAX_REQUEST_SIZE, "1048576");

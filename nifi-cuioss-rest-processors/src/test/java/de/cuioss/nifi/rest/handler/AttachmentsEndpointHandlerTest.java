@@ -22,21 +22,19 @@ import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
 import de.cuioss.nifi.rest.config.AuthMode;
 import de.cuioss.nifi.rest.config.RouteConfiguration;
 import de.cuioss.nifi.rest.config.TrackingMode;
+import de.cuioss.nifi.rest.test.LoopbackServer;
+import de.cuioss.nifi.rest.test.TestHttpClient;
 import de.cuioss.sheriff.token.validation.test.TestTokenHolder;
 import de.cuioss.sheriff.token.validation.test.generator.TestTokenGenerators;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
 import jakarta.json.Json;
 import jakarta.json.JsonObject;
-import org.eclipse.jetty.server.Server;
-import org.eclipse.jetty.server.ServerConnector;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.StringReader;
-import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.*;
@@ -52,14 +50,13 @@ class AttachmentsEndpointHandlerTest {
     /** Attachments hard limit wired for the docs-exact (attachments-max-count=0) C1 route. */
     private static final int C1_HARD_LIMIT = 5;
 
-    private Server server;
-    private HttpClient httpClient;
+    private LoopbackServer server;
+    private TestHttpClient httpClient;
     private TestJwtIssuerConfigService configService;
     private TestTokenHolder tokenHolder;
     private RequestStatusStore statusStore;
     private RequestStatusStoreTest.InMemoryMapCacheClient cacheClient;
     private LinkedBlockingQueue<HttpRequestContainer> queue;
-    private int port;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -130,28 +127,21 @@ class AttachmentsEndpointHandlerTest {
                 httpSecurityEvents, gatewaySecurityEvents,
                 ForwardedRequestResolver.secureDefault(), false);
 
-        server = new Server();
-        var connector = new ServerConnector(server);
-        connector.setPort(0);
-        server.addConnector(connector);
-        server.setHandler(handler);
-        server.start();
-        port = connector.getLocalPort();
-
-        httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        server = LoopbackServer.start(handler);
+        httpClient = new TestHttpClient();
     }
 
     @AfterEach
     void tearDown() throws Exception {
         if (server != null) {
-            server.stop();
+            server.close();
         }
     }
 
     private String createParentEntry(String routePath) throws Exception {
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d%s".formatted(port, routePath)))
+                        .uri(server.uri(routePath))
                         .POST(HttpRequest.BodyPublishers.ofString("{\"test\":true}"))
                         .header("Content-Type", "application/json")
                         .build(),
@@ -167,7 +157,7 @@ class AttachmentsEndpointHandlerTest {
     private HttpResponse<String> postAttachment(String parentTraceId, String body) throws Exception {
         return httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString(body))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -202,7 +192,7 @@ class AttachmentsEndpointHandlerTest {
 
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/api/upload".formatted(port)))
+                        .uri(server.uri("/api/upload"))
                         .POST(HttpRequest.BodyPublishers.ofString("{\"test\":true}"))
                         .header("Content-Type", "application/json")
                         .build(),
@@ -220,7 +210,7 @@ class AttachmentsEndpointHandlerTest {
 
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString("attachment data"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -244,7 +234,7 @@ class AttachmentsEndpointHandlerTest {
 
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, unknownTraceId)))
+                        .uri(server.uri("/attachments/" + unknownTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString("data"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -258,7 +248,7 @@ class AttachmentsEndpointHandlerTest {
     void shouldReturn400ForInvalidUuid() throws Exception {
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/not-a-uuid".formatted(port)))
+                        .uri(server.uri("/attachments/not-a-uuid"))
                         .POST(HttpRequest.BodyPublishers.ofString("data"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -272,7 +262,7 @@ class AttachmentsEndpointHandlerTest {
     void shouldReturn400ForMissingParentTraceId() throws Exception {
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/".formatted(port)))
+                        .uri(server.uri("/attachments/"))
                         .POST(HttpRequest.BodyPublishers.ofString("data"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -289,7 +279,7 @@ class AttachmentsEndpointHandlerTest {
 
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .GET()
                         .build(),
                 HttpResponse.BodyHandlers.ofString());
@@ -304,7 +294,7 @@ class AttachmentsEndpointHandlerTest {
 
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString("data"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -322,7 +312,7 @@ class AttachmentsEndpointHandlerTest {
         for (int i = 0; i < 3; i++) {
             var response = httpClient.send(
                     HttpRequest.newBuilder()
-                            .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                            .uri(server.uri("/attachments/" + parentTraceId))
                             .POST(HttpRequest.BodyPublishers.ofString("attachment " + i))
                             .header("Content-Type", "application/octet-stream")
                             .build(),
@@ -333,7 +323,7 @@ class AttachmentsEndpointHandlerTest {
         // 4th should fail
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString("attachment 4"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -350,7 +340,7 @@ class AttachmentsEndpointHandlerTest {
 
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString("attachment data"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -425,7 +415,7 @@ class AttachmentsEndpointHandlerTest {
 
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString("attachment data"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -449,7 +439,7 @@ class AttachmentsEndpointHandlerTest {
         // Submit one attachment (meets min count of 1)
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString("attachment data"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -469,7 +459,7 @@ class AttachmentsEndpointHandlerTest {
 
         var response = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/attachments/%s".formatted(port, parentTraceId)))
+                        .uri(server.uri("/attachments/" + parentTraceId))
                         .POST(HttpRequest.BodyPublishers.ofString("attachment"))
                         .header("Content-Type", "application/octet-stream")
                         .build(),
@@ -485,7 +475,7 @@ class AttachmentsEndpointHandlerTest {
         // Query status of the attachment
         var statusResponse = httpClient.send(
                 HttpRequest.newBuilder()
-                        .uri(URI.create("http://127.0.0.1:%d/status/%s".formatted(port, attachmentTraceId)))
+                        .uri(server.uri("/status/" + attachmentTraceId))
                         .GET()
                         .build(),
                 HttpResponse.BodyHandlers.ofString());

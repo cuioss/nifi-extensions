@@ -16,6 +16,8 @@
  */
 package de.cuioss.nifi.rest.server;
 
+import de.cuioss.nifi.rest.test.LoopbackServer;
+import de.cuioss.nifi.rest.test.TestHttpClient;
 import de.cuioss.test.juli.LogAsserts;
 import de.cuioss.test.juli.TestLogLevel;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
@@ -28,16 +30,20 @@ import org.junit.jupiter.api.*;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.SecureRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 @DisplayName("JettyServerManager")
 @EnableTestLogger
@@ -75,7 +81,7 @@ class JettyServerManagerTest {
         @Test
         @DisplayName("Should start on specified port")
         void shouldStartOnSpecifiedPort() {
-            manager.start(0, echoHandler());
+            manager.start(0, LoopbackServer.HOST, echoHandler(), null);
 
             assertTrue(manager.isRunning());
             assertTrue(manager.getPort() > 0);
@@ -84,7 +90,7 @@ class JettyServerManagerTest {
         @Test
         @DisplayName("Should stop gracefully")
         void shouldStopGracefully() {
-            manager.start(0, echoHandler());
+            manager.start(0, LoopbackServer.HOST, echoHandler(), null);
             assertTrue(manager.isRunning());
 
             manager.stop();
@@ -95,20 +101,20 @@ class JettyServerManagerTest {
         @Test
         @DisplayName("Should reject double start")
         void shouldRejectDoubleStart() {
-            manager.start(0, echoHandler());
+            manager.start(0, LoopbackServer.HOST, echoHandler(), null);
 
             var handler = echoHandler();
             assertThrows(IllegalStateException.class,
-                    () -> manager.start(0, handler));
+                    () -> manager.start(0, LoopbackServer.HOST, handler, null));
         }
 
         @Test
         @DisplayName("Should allow restart after stop")
         void shouldAllowRestartAfterStop() {
-            manager.start(0, echoHandler());
+            manager.start(0, LoopbackServer.HOST, echoHandler(), null);
             manager.stop();
 
-            manager.start(0, echoHandler());
+            manager.start(0, LoopbackServer.HOST, echoHandler(), null);
 
             assertTrue(manager.isRunning());
         }
@@ -131,12 +137,12 @@ class JettyServerManagerTest {
             // Arrange — occupy a port so the second manager's bind fails
             var blocker = new JettyServerManager();
             try {
-                blocker.start(0, echoHandler());
+                blocker.start(0, LoopbackServer.HOST, echoHandler(), null);
                 int occupiedPort = blocker.getPort();
 
                 var handler = echoHandler();
                 assertThrows(IllegalStateException.class,
-                        () -> manager.start(occupiedPort, handler),
+                        () -> manager.start(occupiedPort, LoopbackServer.HOST, handler, null),
                         "Starting on an occupied port must fail");
 
                 // The partially-started server must be cleaned up...
@@ -144,7 +150,7 @@ class JettyServerManagerTest {
                 assertEquals(-1, manager.getPort());
 
                 // ...and a subsequent start on a free port must succeed
-                manager.start(0, echoHandler());
+                manager.start(0, LoopbackServer.HOST, echoHandler(), null);
                 assertTrue(manager.isRunning());
             } finally {
                 blocker.stop();
@@ -159,9 +165,9 @@ class JettyServerManagerTest {
         @Test
         @DisplayName("Should accept HTTP request")
         void shouldAcceptHttpRequest() throws Exception {
-            manager.start(0, echoHandler());
+            manager.start(0, LoopbackServer.HOST, echoHandler(), null);
 
-            HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+            var client = new TestHttpClient();
             var response = client.send(
                     HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + manager.getPort() + "/test"))
                             .GET().build(),
@@ -176,37 +182,70 @@ class JettyServerManagerTest {
     @DisplayName("Host Binding")
     class HostBinding {
 
+        private final AtomicInteger requests = new AtomicInteger();
+
+        @BeforeEach
+        void requireOtherHost() throws Exception {
+            assumeTrue(LoopbackServer.isOtherHostAvailable(),
+                    "Without a second local address, one host cannot be told from all interfaces");
+        }
+
         @Test
-        @DisplayName("Should bind to specified host")
-        void shouldBindToSpecifiedHost() throws Exception {
-            manager.start(0, "127.0.0.1", echoHandler(), null);
+        @DisplayName("Should bind to the specified host only")
+        void shouldBindToSpecifiedHostOnly() throws Exception {
+            manager.start(0, LoopbackServer.HOST, countingHandler(), null);
 
-            assertTrue(manager.isRunning());
-
-            HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
-            var response = client.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + manager.getPort() + "/test"))
-                            .GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
-
-            assertEquals(200, response.statusCode());
-            assertEquals("OK", response.body());
+            assertEquals(0, requestsReceivedOn("[" + LoopbackServer.OTHER_HOST + "]"),
+                    "The server should not listen on another address");
+            assertEquals(1, requestsReceivedOn(LoopbackServer.HOST),
+                    "The server should listen on the specified host");
         }
 
         @Test
         @DisplayName("Should bind to all interfaces when host is null")
         void shouldBindToAllInterfacesWhenHostIsNull() throws Exception {
-            manager.start(0, null, echoHandler(), null);
+            manager.start(portFreeOnOtherHost(), null, countingHandler(), null);
 
-            assertTrue(manager.isRunning());
+            assertEquals(1, requestsReceivedOn("[" + LoopbackServer.OTHER_HOST + "]"),
+                    "The server should listen on every address");
+        }
 
-            HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
-            var response = client.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + manager.getPort() + "/test"))
-                            .GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
+        private Handler countingHandler() {
+            return new Handler.Wrapper(echoHandler()) {
+                @Override
+                public boolean handle(Request request, Response response, Callback callback) throws Exception {
+                    requests.incrementAndGet();
+                    return super.handle(request, response, callback);
+                }
+            };
+        }
 
-            assertEquals(200, response.statusCode());
+        /**
+         * Sends one request to the port of the manager and returns how many requests arrived at the
+         * manager's server. The answer itself proves nothing: on the other address, a different
+         * program may hold the same port.
+         */
+        private int requestsReceivedOn(String host) throws InterruptedException {
+            int before = requests.get();
+            try {
+                new TestHttpClient().send(
+                        HttpRequest.newBuilder(URI.create("http://" + host + ":" + manager.getPort() + "/test"))
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+            } catch (IOException e) {
+                // Nobody listens there. The count below shows it.
+            }
+            return requests.get() - before;
+        }
+
+        /**
+         * Returns a port that no program holds on the other address. A listener on all interfaces
+         * that asks for any free port gets no such guarantee, see {@link LoopbackServer}.
+         */
+        private static int portFreeOnOtherHost() throws IOException {
+            try (var socket = new ServerSocket(0, 1, InetAddress.getByName(LoopbackServer.OTHER_HOST))) {
+                return socket.getLocalPort();
+            }
         }
     }
 
@@ -218,16 +257,13 @@ class JettyServerManagerTest {
         @DisplayName("Should accept HTTPS request with SSL context")
         void shouldAcceptHttpsRequest() throws Exception {
             SSLContext serverSslContext = createSelfSignedSslContext();
-            manager.start(0, echoHandler(), serverSslContext);
+            manager.start(0, LoopbackServer.HOST, echoHandler(), serverSslContext);
 
             assertTrue(manager.isRunning());
             assertTrue(manager.getPort() > 0);
 
             // Create client that trusts the self-signed cert
-            HttpClient client = HttpClient.newBuilder()
-                    .version(HttpClient.Version.HTTP_1_1)
-                    .sslContext(createTestTrustSslContext())
-                    .build();
+            var client = new TestHttpClient(createTestTrustSslContext());
 
             var response = client.send(
                     HttpRequest.newBuilder(URI.create("https://localhost:" + manager.getPort() + "/test"))
@@ -242,9 +278,9 @@ class JettyServerManagerTest {
         @DisplayName("Should reject plain HTTP on HTTPS port")
         void shouldRejectPlainHttpOnHttpsPort() throws Exception {
             SSLContext serverSslContext = createSelfSignedSslContext();
-            manager.start(0, echoHandler(), serverSslContext);
+            manager.start(0, LoopbackServer.HOST, echoHandler(), serverSslContext);
 
-            HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+            var client = new TestHttpClient();
 
             assertThrows(Exception.class, () -> client.send(
                     HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + manager.getPort() + "/test"))
@@ -260,7 +296,7 @@ class JettyServerManagerTest {
         @Test
         @DisplayName("Should log server started")
         void shouldLogServerStarted() {
-            manager.start(0, echoHandler());
+            manager.start(0, LoopbackServer.HOST, echoHandler(), null);
 
             LogAsserts.assertLogMessagePresentContaining(TestLogLevel.INFO, "REST-1:");
         }
@@ -268,7 +304,7 @@ class JettyServerManagerTest {
         @Test
         @DisplayName("Should log server stopped")
         void shouldLogServerStopped() {
-            manager.start(0, echoHandler());
+            manager.start(0, LoopbackServer.HOST, echoHandler(), null);
             manager.stop();
 
             LogAsserts.assertLogMessagePresentContaining(TestLogLevel.INFO, "REST-2:");

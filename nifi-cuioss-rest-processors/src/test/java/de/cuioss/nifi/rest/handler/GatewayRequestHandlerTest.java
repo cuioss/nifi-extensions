@@ -22,6 +22,8 @@ import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
 import de.cuioss.nifi.rest.RestApiLogMessages;
 import de.cuioss.nifi.rest.config.RouteConfiguration;
 import de.cuioss.nifi.rest.handler.GatewaySecurityEvents.EventType;
+import de.cuioss.nifi.rest.test.LoopbackServer;
+import de.cuioss.nifi.rest.test.TestHttpClient;
 import de.cuioss.nifi.rest.validation.JsonSchemaValidator;
 import de.cuioss.sheriff.token.commons.events.SecurityEventCounter;
 import de.cuioss.sheriff.token.validation.exception.TokenValidationException;
@@ -31,8 +33,6 @@ import de.cuioss.test.juli.LogAsserts;
 import de.cuioss.test.juli.TestLogLevel;
 import de.cuioss.test.juli.TestLoggerFactory;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
-import org.eclipse.jetty.server.Server;
-import org.eclipse.jetty.server.ServerConnector;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ArgumentsSource;
@@ -40,7 +40,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
@@ -58,12 +57,11 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnableTestLogger
 class GatewayRequestHandlerTest {
 
-    private Server server;
-    private HttpClient httpClient;
+    private LoopbackServer server;
+    private TestHttpClient httpClient;
     private LinkedBlockingQueue<HttpRequestContainer> queue;
     private TestJwtIssuerConfigService mockConfigService;
     private GatewayRequestHandler handler;
-    private int port;
     private TestTokenHolder tokenHolder;
 
     private static final int GLOBAL_MAX_REQUEST_SIZE = 1_048_576;
@@ -108,26 +106,19 @@ class GatewayRequestHandlerTest {
                 toHandlers(routes, queue, GLOBAL_MAX_REQUEST_SIZE),
                 mockConfigService, GLOBAL_MAX_REQUEST_SIZE);
 
-        server = new Server();
-        ServerConnector connector = new ServerConnector(server);
-        connector.setPort(0);
-        server.addConnector(connector);
-        server.setHandler(handler);
-        server.start();
-
-        port = connector.getLocalPort();
-        httpClient = newHttpClient();
+        server = LoopbackServer.start(handler);
+        httpClient = new TestHttpClient();
     }
 
     @AfterEach
     void tearDown() throws Exception {
-        if (server != null && server.isRunning()) {
-            server.stop();
+        if (server != null) {
+            server.close();
         }
     }
 
     private URI uri(String path) {
-        return URI.create("http://127.0.0.1:" + port + path);
+        return server.uri(path);
     }
 
     private HttpRequest.Builder requestBuilder(String path) {
@@ -136,45 +127,12 @@ class GatewayRequestHandlerTest {
     }
 
     /**
-     * Builds the HTTP client used by the tests. The client is pinned to HTTP/1.1: the JDK client
-     * defaults to HTTP/2 and its cleartext {@code http://} negotiation against the embedded Jetty
-     * server has an intermittent race that surfaces as {@code "HTTP/1.1 header parser received no
-     * bytes"} / {@code EOFException}, made more likely by the CPU contention of a parallel
-     * ({@code -T}) build. Pinning HTTP/1.1 removes the negotiation entirely.
-     */
-    private static HttpClient newHttpClient() {
-        return HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
-    }
-
-    /**
-     * Sends a request, retrying on the rare transient connection error (a pooled keep-alive
-     * connection reset by the server). Belt-and-suspenders on top of {@link #newHttpClient()}: on
-     * {@code IOException} it backs off briefly and retries on the same client — the JDK
-     * {@link HttpClient} discards the broken pooled connection and opens a fresh one on the next
-     * send, so re-creating the client (and leaking its selector/manager threads) is unnecessary.
-     */
-    private HttpResponse<String> sendWithRetry(HttpRequest request,
-            HttpResponse.BodyHandler<String> handler) throws Exception {
-        IOException last = null;
-        for (int attempt = 1; attempt <= 4; attempt++) {
-            try {
-                return httpClient.send(request, handler);
-            } catch (IOException e) {
-                last = e;
-                Thread.sleep(50L * attempt);
-            }
-        }
-        throw last;
-    }
-
-    /**
      * Asserts that a malicious/malformed request is rejected. A request is "rejected" when the
      * server either returns a non-200 status or refuses it at the connection level — Jetty rejects
      * some malformed URIs (e.g. an encoded {@code %00}) by closing the connection without an HTTP
      * response, surfacing as {@link IOException} ("received no bytes"). Both outcomes mean the
      * malicious request was never served, so both pass. {@link IllegalArgumentException} covers
-     * attack strings that are illegal to even parse into a URI. No retry here: for a rejection test
-     * a connection-level refusal is the expected result, not a transient flake to retry.
+     * attack strings that are illegal to even parse into a URI.
      */
     private void assertRejected(HttpRequest request, String description) throws Exception {
         try {
@@ -192,7 +150,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should return 404 for unknown path")
         void shouldReturn404ForUnknownPath() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/unknown").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -206,7 +164,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should return 405 for disallowed method")
         void shouldReturn405ForDisallowedMethod() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health")
                             .POST(HttpRequest.BodyPublishers.ofString("{}"))
                             .header("Content-Type", "application/json")
@@ -222,7 +180,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should match exact path")
         void shouldMatchExactPath() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -241,23 +199,14 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("disabled").path("/api/disabled")
                             .enabled(false).method("GET").build()), disabledQueue, GLOBAL_MAX_REQUEST_SIZE),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE);
-            Server disabledServer = new Server();
-            ServerConnector connector = new ServerConnector(disabledServer);
-            connector.setPort(0);
-            disabledServer.addConnector(connector);
-            disabledServer.setHandler(disabledHandler);
-            disabledServer.start();
-            try {
-                int disabledPort = connector.getLocalPort();
-                var response = sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + disabledPort + "/api/disabled"))
+            try (var disabledServer = LoopbackServer.start(disabledHandler)) {
+                var response = httpClient.send(
+                        HttpRequest.newBuilder(disabledServer.uri("/api/disabled"))
                                 .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                                 .GET().build(),
                         HttpResponse.BodyHandlers.ofString());
 
                 assertEquals(404, response.statusCode());
-            } finally {
-                disabledServer.stop();
             }
         }
     }
@@ -266,10 +215,9 @@ class GatewayRequestHandlerTest {
     @DisplayName("Pattern Route Matching")
     class PatternRouteMatching {
 
-        private Server patternServer;
+        private LoopbackServer patternServer;
         private LinkedBlockingQueue<HttpRequestContainer> patternQueue;
         private GatewayRequestHandler patternHandler;
-        private int patternPort;
 
         /**
          * Starts a dedicated server whose handler routes the given routes, so the
@@ -280,18 +228,12 @@ class GatewayRequestHandlerTest {
             patternHandler = new GatewayRequestHandler(
                     toHandlers(routes, patternQueue, GLOBAL_MAX_REQUEST_SIZE),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE);
-            patternServer = new Server();
-            ServerConnector connector = new ServerConnector(patternServer);
-            connector.setPort(0);
-            patternServer.addConnector(connector);
-            patternServer.setHandler(patternHandler);
-            patternServer.start();
-            patternPort = connector.getLocalPort();
+            patternServer = LoopbackServer.start(patternHandler);
         }
 
         private HttpResponse<String> get(String path) throws Exception {
-            return sendWithRetry(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + patternPort + path))
+            return httpClient.send(
+                    HttpRequest.newBuilder(patternServer.uri(path))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -299,8 +241,8 @@ class GatewayRequestHandlerTest {
 
         @AfterEach
         void stopPatternServer() throws Exception {
-            if (patternServer != null && patternServer.isRunning()) {
-                patternServer.stop();
+            if (patternServer != null) {
+                patternServer.close();
             }
         }
 
@@ -393,17 +335,9 @@ class GatewayRequestHandlerTest {
                             .method("POST").build()), queue, 10),
                     mockConfigService, 10); // 10 bytes max
 
-            Server smallServer = new Server();
-            ServerConnector connector = new ServerConnector(smallServer);
-            connector.setPort(0);
-            smallServer.addConnector(connector);
-            smallServer.setHandler(smallHandler);
-            smallServer.start();
-
-            int smallPort = connector.getLocalPort();
-            try {
-                var response = sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + smallPort + "/api/data"))
+            try (var smallServer = LoopbackServer.start(smallHandler)) {
+                var response = httpClient.send(
+                        HttpRequest.newBuilder(smallServer.uri("/api/data"))
                                 .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                                 .header("Content-Type", "application/json")
                                 .POST(HttpRequest.BodyPublishers.ofString("a]".repeat(100)))
@@ -413,8 +347,6 @@ class GatewayRequestHandlerTest {
                 assertEquals(413, response.statusCode());
                 assertTrue(response.body().contains("Payload Too Large"));
                 assertEquals(1L, smallHandler.getGatewaySecurityEvents().getCount(EventType.BODY_TOO_LARGE));
-            } finally {
-                smallServer.stop();
             }
         }
 
@@ -428,17 +360,9 @@ class GatewayRequestHandlerTest {
                             .method("POST").build()), queue, 10),
                     mockConfigService, 10); // 10 bytes max
 
-            Server smallServer = new Server();
-            ServerConnector connector = new ServerConnector(smallServer);
-            connector.setPort(0);
-            smallServer.addConnector(connector);
-            smallServer.setHandler(smallHandler);
-            smallServer.start();
-
-            int smallPort = connector.getLocalPort();
-            try {
-                var response = sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + smallPort + "/api/data"))
+            try (var smallServer = LoopbackServer.start(smallHandler)) {
+                var response = httpClient.send(
+                        HttpRequest.newBuilder(smallServer.uri("/api/data"))
                                 .header("Content-Type", "application/json")
                                 .POST(HttpRequest.BodyPublishers.ofString("a]".repeat(100)))
                                 .build(),
@@ -448,8 +372,6 @@ class GatewayRequestHandlerTest {
                 assertEquals(0L, smallHandler.getGatewaySecurityEvents().getCount(EventType.BODY_TOO_LARGE),
                         "Body size must not be evaluated for unauthenticated requests");
                 assertEquals(1L, smallHandler.getGatewaySecurityEvents().getCount(EventType.MISSING_BEARER_TOKEN));
-            } finally {
-                smallServer.stop();
             }
         }
     }
@@ -461,7 +383,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should return 401 when no Authorization header")
         void shouldReturn401WhenNoAuthorizationHeader() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     HttpRequest.newBuilder(uri("/api/health")).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -477,7 +399,7 @@ class GatewayRequestHandlerTest {
                     new TokenValidationException(SecurityEventCounter.EventType.FAILED_TO_DECODE_JWT,
                             "Invalid token"));
 
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -489,7 +411,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should return 401 for malformed Bearer header")
         void shouldReturn401ForMalformedBearerHeader() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     HttpRequest.newBuilder(uri("/api/health"))
                             .header("Authorization", "Bearer ")
                             .GET().build(),
@@ -502,7 +424,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should accept valid token")
         void shouldAcceptValidToken() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -519,7 +441,7 @@ class GatewayRequestHandlerTest {
         @DisplayName("Should return 403 when roles are missing")
         void shouldReturn403WhenRolesMissing() throws Exception {
             // users route requires ADMIN role — default test token doesn't have it
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/users").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -532,7 +454,7 @@ class GatewayRequestHandlerTest {
         @DisplayName("Should return 403 with insufficient_scope challenge when scopes are missing")
         void shouldReturn403WhenScopesMissing() throws Exception {
             // data route requires READ scope
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/data").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -547,7 +469,7 @@ class GatewayRequestHandlerTest {
         @DisplayName("Should pass when no auth requirements")
         void shouldPassWhenNoAuthRequirements() throws Exception {
             // health route has no roles/scopes requirements
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -563,7 +485,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should enqueue successful GET request")
         void shouldEnqueueSuccessfulGetRequest() throws Exception {
-            sendWithRetry(
+            httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -583,7 +505,7 @@ class GatewayRequestHandlerTest {
             // But data requires READ scope. Let's make a minimal setup.
             // Instead, test the response for a successfully authed POST route
             // by verifying the response status for the existing health route
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -609,26 +531,17 @@ class GatewayRequestHandlerTest {
                     new de.cuioss.http.security.monitoring.SecurityEventCounter(), tinyEvents,
                     ForwardedRequestResolver.secureDefault(), false);
 
-            Server tinyServer = new Server();
-            ServerConnector connector = new ServerConnector(tinyServer);
-            connector.setPort(0);
-            tinyServer.addConnector(connector);
-            tinyServer.setHandler(tinyHandler);
-            tinyServer.start();
-
-            int tinyPort = connector.getLocalPort();
-
-            try {
+            try (var tinyServer = LoopbackServer.start(tinyHandler)) {
                 // Fill the queue
-                sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + tinyPort + "/api/health"))
+                httpClient.send(
+                        HttpRequest.newBuilder(tinyServer.uri("/api/health"))
                                 .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                                 .GET().build(),
                         HttpResponse.BodyHandlers.ofString());
 
                 // This one should get 503
-                var response = sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + tinyPort + "/api/health"))
+                var response = httpClient.send(
+                        HttpRequest.newBuilder(tinyServer.uri("/api/health"))
                                 .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                                 .GET().build(),
                         HttpResponse.BodyHandlers.ofString());
@@ -636,8 +549,6 @@ class GatewayRequestHandlerTest {
                 assertEquals(503, response.statusCode());
                 assertTrue(response.body().contains("Service Unavailable"));
                 assertEquals(1L, tinyHandler.getGatewaySecurityEvents().getCount(EventType.QUEUE_FULL));
-            } finally {
-                tinyServer.stop();
             }
         }
     }
@@ -656,17 +567,9 @@ class GatewayRequestHandlerTest {
                             .method("GET").createFlowFile(false).build()), noFlowFileQueue, GLOBAL_MAX_REQUEST_SIZE),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE);
 
-            Server noFlowFileServer = new Server();
-            ServerConnector connector = new ServerConnector(noFlowFileServer);
-            connector.setPort(0);
-            noFlowFileServer.addConnector(connector);
-            noFlowFileServer.setHandler(noFlowFileHandler);
-            noFlowFileServer.start();
-            int noFlowFilePort = connector.getLocalPort();
-
-            try {
-                var response = sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + noFlowFilePort + "/api/health"))
+            try (var noFlowFileServer = LoopbackServer.start(noFlowFileHandler)) {
+                var response = httpClient.send(
+                        HttpRequest.newBuilder(noFlowFileServer.uri("/api/health"))
                                 .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                                 .GET().build(),
                         HttpResponse.BodyHandlers.ofString());
@@ -675,8 +578,6 @@ class GatewayRequestHandlerTest {
                 assertEquals(200, response.statusCode());
                 // But no FlowFile should have been enqueued
                 assertTrue(noFlowFileQueue.isEmpty(), "Queue should be empty for createFlowFile=false route");
-            } finally {
-                noFlowFileServer.stop();
             }
         }
     }
@@ -688,7 +589,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should return 200 when route is matched")
         void shouldReturn200WhenRouteMatched() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -703,7 +604,7 @@ class GatewayRequestHandlerTest {
                     new TokenValidationException(SecurityEventCounter.EventType.FAILED_TO_DECODE_JWT,
                             "bad token"));
 
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -731,7 +632,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should accept legitimate paths")
         void shouldAcceptLegitimatePaths() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -756,7 +657,7 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should accept legitimate query parameters under strict posture")
         void shouldAcceptLegitimateQueryParameter() throws Exception {
-            var response = sendWithRetry(
+            var response = httpClient.send(
                     requestBuilder("/api/health?page=2&size=50").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -807,12 +708,9 @@ class GatewayRequestHandlerTest {
      * as a successful rejection.
      */
     private void assertAttackRejected(AttackTestCase testCase) throws Exception {
-        String attackUrl = "http://127.0.0.1:" + port + "/api/health" + testCase.attackString();
         HttpRequest request;
         try {
-            request = HttpRequest.newBuilder(URI.create(attackUrl))
-                    .header("Authorization", "Bearer " + tokenHolder.getRawToken())
-                    .GET().build();
+            request = requestBuilder("/api/health" + testCase.attackString()).GET().build();
         } catch (IllegalArgumentException e) {
             // Attack string is not even a legal URI — rejected at parse level.
             return;
@@ -825,8 +723,7 @@ class GatewayRequestHandlerTest {
     class SchemaValidation {
 
         private Path schemaFile;
-        private int schemaPort;
-        private Server schemaServer;
+        private LoopbackServer schemaServer;
         private GatewayRequestHandler schemaHandler;
 
         @BeforeEach
@@ -867,19 +764,13 @@ class GatewayRequestHandlerTest {
                     new de.cuioss.http.security.monitoring.SecurityEventCounter(), schemaEvents,
                     ForwardedRequestResolver.secureDefault(), false);
 
-            schemaServer = new Server();
-            ServerConnector connector = new ServerConnector(schemaServer);
-            connector.setPort(0);
-            schemaServer.addConnector(connector);
-            schemaServer.setHandler(schemaHandler);
-            schemaServer.start();
-            schemaPort = connector.getLocalPort();
+            schemaServer = LoopbackServer.start(schemaHandler);
         }
 
         @AfterEach
         void tearDownSchema() throws Exception {
-            if (schemaServer != null && schemaServer.isRunning()) {
-                schemaServer.stop();
+            if (schemaServer != null) {
+                schemaServer.close();
             }
             Files.deleteIfExists(schemaFile);
         }
@@ -887,8 +778,8 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should return 422 for invalid body")
         void shouldReturn422ForInvalidBody() throws Exception {
-            var response = sendWithRetry(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + schemaPort + "/api/validated"))
+            var response = httpClient.send(
+                    HttpRequest.newBuilder(schemaServer.uri("/api/validated"))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString("""
@@ -908,8 +799,8 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should return 422 with violations array in response")
         void shouldReturn422WithViolationsArray() throws Exception {
-            var response = sendWithRetry(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + schemaPort + "/api/validated"))
+            var response = httpClient.send(
+                    HttpRequest.newBuilder(schemaServer.uri("/api/validated"))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString("""
@@ -927,8 +818,8 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should return 202 for valid body")
         void shouldReturn202ForValidBody() throws Exception {
-            var response = sendWithRetry(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + schemaPort + "/api/validated"))
+            var response = httpClient.send(
+                    HttpRequest.newBuilder(schemaServer.uri("/api/validated"))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString("""
@@ -943,8 +834,8 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should skip validation when no schema configured")
         void shouldSkipValidationWhenNoSchema() throws Exception {
-            var response = sendWithRetry(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + schemaPort + "/api/noschema"))
+            var response = httpClient.send(
+                    HttpRequest.newBuilder(schemaServer.uri("/api/noschema"))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString("any invalid json content"))
@@ -958,8 +849,8 @@ class GatewayRequestHandlerTest {
         @DisplayName("Should reject empty body when schema is configured")
         void shouldRejectEmptyBody() throws Exception {
             // POST with empty body should fail schema validation
-            var response = sendWithRetry(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + schemaPort + "/api/validated"))
+            var response = httpClient.send(
+                    HttpRequest.newBuilder(schemaServer.uri("/api/validated"))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.noBody())
@@ -974,9 +865,8 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should not 422 a body-less GET on a schema route (M1)")
         void shouldNotValidateBodyLessGetOnSchemaRoute() throws Exception {
-            var response = sendWithRetry(
-                    HttpRequest.newBuilder(URI.create(
-                            "http://127.0.0.1:" + schemaPort + "/api/validated-multi"))
+            var response = httpClient.send(
+                    HttpRequest.newBuilder(schemaServer.uri("/api/validated-multi"))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -990,9 +880,8 @@ class GatewayRequestHandlerTest {
         @Test
         @DisplayName("Should not 422 a body-less DELETE on a schema route (M1)")
         void shouldNotValidateBodyLessDeleteOnSchemaRoute() throws Exception {
-            var response = sendWithRetry(
-                    HttpRequest.newBuilder(URI.create(
-                            "http://127.0.0.1:" + schemaPort + "/api/validated-multi"))
+            var response = httpClient.send(
+                    HttpRequest.newBuilder(schemaServer.uri("/api/validated-multi"))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .DELETE().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -1027,18 +916,10 @@ class GatewayRequestHandlerTest {
                             inlineValidator, new GatewaySecurityEvents()),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE);
 
-            Server inlineServer = new Server();
-            ServerConnector connector = new ServerConnector(inlineServer);
-            connector.setPort(0);
-            inlineServer.addConnector(connector);
-            inlineServer.setHandler(inlineHandler);
-            inlineServer.start();
-            int inlinePort = connector.getLocalPort();
-
-            try {
+            try (var inlineServer = LoopbackServer.start(inlineHandler)) {
                 // Valid body
-                var validResponse = sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + inlinePort + "/api/inline"))
+                var validResponse = httpClient.send(
+                        HttpRequest.newBuilder(inlineServer.uri("/api/inline"))
                                 .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                                 .header("Content-Type", "application/json")
                                 .POST(HttpRequest.BodyPublishers.ofString("{\"title\": \"Hello\"}"))
@@ -1047,16 +928,14 @@ class GatewayRequestHandlerTest {
                 assertEquals(202, validResponse.statusCode());
 
                 // Invalid body — missing required field
-                var invalidResponse = sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + inlinePort + "/api/inline"))
+                var invalidResponse = httpClient.send(
+                        HttpRequest.newBuilder(inlineServer.uri("/api/inline"))
                                 .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                                 .header("Content-Type", "application/json")
                                 .POST(HttpRequest.BodyPublishers.ofString("{\"other\": 1}"))
                                 .build(),
                         HttpResponse.BodyHandlers.ofString());
                 assertEquals(422, invalidResponse.statusCode());
-            } finally {
-                inlineServer.stop();
             }
         }
     }
@@ -1076,17 +955,9 @@ class GatewayRequestHandlerTest {
                             .method("GET").build()), testQueue, GLOBAL_MAX_REQUEST_SIZE),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE);
 
-            Server testServer = new Server();
-            ServerConnector connector = new ServerConnector(testServer);
-            connector.setPort(0);
-            testServer.addConnector(connector);
-            testServer.setHandler(localHandler);
-            testServer.start();
-            int testPort = connector.getLocalPort();
-
-            try {
-                var response = sendWithRetry(
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + testPort + testCase.legitimatePattern()))
+            try (var testServer = LoopbackServer.start(localHandler)) {
+                var response = httpClient.send(
+                        HttpRequest.newBuilder(testServer.uri(testCase.legitimatePattern()))
                                 .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                                 .GET().build(),
                         HttpResponse.BodyHandlers.ofString());
@@ -1094,8 +965,6 @@ class GatewayRequestHandlerTest {
                 // Should NOT be 400 — legitimate patterns must pass security validation
                 assertNotEquals(400, response.statusCode(),
                         "False positive: rejected legitimate pattern: " + testCase.description());
-            } finally {
-                testServer.stop();
             }
         }
     }
@@ -1107,10 +976,9 @@ class GatewayRequestHandlerTest {
         // The gateway is secure-by-default: a proxy prefix is honored only when it is
         // in the operator-configured allowlist. This handler allowlists /nifi-proxy and
         // /gw so the honored-prefix cases route, while a spoofed /attacker prefix does not.
-        private Server proxyServer;
+        private LoopbackServer proxyServer;
         private LinkedBlockingQueue<HttpRequestContainer> proxyQueue;
         private GatewayRequestHandler proxyHandler;
-        private int proxyPort;
 
         @BeforeEach
         void setUpProxy() throws Exception {
@@ -1122,29 +990,23 @@ class GatewayRequestHandlerTest {
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
                     new de.cuioss.http.security.monitoring.SecurityEventCounter(), proxyEvents,
                     ForwardedRequestResolver.create(false, Set.of("/nifi-proxy", "/gw"), Set.of(), "defaults"), true);
-            proxyServer = new Server();
-            ServerConnector connector = new ServerConnector(proxyServer);
-            connector.setPort(0);
-            proxyServer.addConnector(connector);
-            proxyServer.setHandler(proxyHandler);
-            proxyServer.start();
-            proxyPort = connector.getLocalPort();
+            proxyServer = LoopbackServer.start(proxyHandler);
         }
 
         @AfterEach
         void tearDownProxy() throws Exception {
-            if (proxyServer != null && proxyServer.isRunning()) {
-                proxyServer.stop();
+            if (proxyServer != null) {
+                proxyServer.close();
             }
         }
 
         private HttpResponse<String> get(String path, String headerName, String headerValue) throws Exception {
-            var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + proxyPort + path))
+            var builder = HttpRequest.newBuilder(proxyServer.uri(path))
                     .header("Authorization", "Bearer " + tokenHolder.getRawToken());
             if (headerName != null) {
                 builder.header(headerName, headerValue);
             }
-            return sendWithRetry(builder.GET().build(), HttpResponse.BodyHandlers.ofString());
+            return httpClient.send(builder.GET().build(), HttpResponse.BodyHandlers.ofString());
         }
 
         @Test
@@ -1259,22 +1121,13 @@ class GatewayRequestHandlerTest {
          */
         private HttpResponse<String> sendVia(GatewayRequestHandler h, String path,
                 String headerName, String headerValue) throws Exception {
-            Server srv = new Server();
-            ServerConnector connector = new ServerConnector(srv);
-            connector.setPort(0);
-            srv.addConnector(connector);
-            srv.setHandler(h);
-            srv.start();
-            try {
-                int localPort = connector.getLocalPort();
-                var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + localPort + path))
+            try (var srv = LoopbackServer.start(h)) {
+                var builder = HttpRequest.newBuilder(srv.uri(path))
                         .header("Authorization", "Bearer " + tokenHolder.getRawToken());
                 if (headerName != null) {
                     builder.header(headerName, headerValue);
                 }
-                return sendWithRetry(builder.GET().build(), HttpResponse.BodyHandlers.ofString());
-            } finally {
-                srv.stop();
+                return httpClient.send(builder.GET().build(), HttpResponse.BodyHandlers.ofString());
             }
         }
 
@@ -1335,9 +1188,8 @@ class GatewayRequestHandlerTest {
     @DisplayName("Forwarded client IP")
     class ForwardedClientIp {
 
-        private Server srv;
+        private LoopbackServer srv;
         private LinkedBlockingQueue<HttpRequestContainer> forwardedQueue;
-        private int localPort;
 
         private GatewayRequestHandler handlerWithTrustedProxies(Set<String> trustedProxies) {
             forwardedQueue = new LinkedBlockingQueue<>(50);
@@ -1351,26 +1203,20 @@ class GatewayRequestHandlerTest {
         }
 
         private void start(GatewayRequestHandler handler) throws Exception {
-            srv = new Server();
-            ServerConnector connector = new ServerConnector(srv);
-            connector.setPort(0);
-            srv.addConnector(connector);
-            srv.setHandler(handler);
-            srv.start();
-            localPort = connector.getLocalPort();
+            srv = LoopbackServer.start(handler);
         }
 
         private HttpResponse<String> getWithXff(String xff) throws Exception {
-            var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + localPort + "/api/data"))
+            var builder = HttpRequest.newBuilder(srv.uri("/api/data"))
                     .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                     .header("X-Forwarded-For", xff);
-            return sendWithRetry(builder.GET().build(), HttpResponse.BodyHandlers.ofString());
+            return httpClient.send(builder.GET().build(), HttpResponse.BodyHandlers.ofString());
         }
 
         @AfterEach
         void stopServer() throws Exception {
-            if (srv != null && srv.isRunning()) {
-                srv.stop();
+            if (srv != null) {
+                srv.close();
             }
         }
 

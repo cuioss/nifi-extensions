@@ -16,6 +16,8 @@
  */
 package de.cuioss.nifi.ui.servlets;
 
+import io.restassured.config.HttpClientConfig;
+import io.restassured.config.RestAssuredConfig;
 import io.restassured.specification.RequestSpecification;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
@@ -25,6 +27,7 @@ import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.function.Consumer;
 
 import static io.restassured.RestAssured.given;
@@ -35,8 +38,17 @@ import static io.restassured.RestAssured.given;
  * configurator lambda and stores the returned {@link ServerHandle}. The handle
  * encapsulates the Jetty server and its allocated port, avoiding global
  * {@code RestAssured} state mutation and enabling future parallel test execution.
+ * <p>
+ * The server listens on {@value #HOST} only. On macOS, a listener on all interfaces can be
+ * given a port that another program already holds on {@value #HOST}. Calls to {@value #HOST}
+ * then reach that program instead of the test server, and the test fails at random or waits
+ * for an answer that never comes.
  */
 final class EmbeddedServletTestSupport {
+
+    private static final String HOST = "127.0.0.1";
+
+    private static final Duration TIMEOUT = Duration.ofSeconds(30);
 
     private EmbeddedServletTestSupport() {
         // utility
@@ -50,10 +62,13 @@ final class EmbeddedServletTestSupport {
 
         /**
          * Returns a REST Assured {@link RequestSpecification} bound to this server's
-         * host and port. Use this instead of the static {@code given()}.
+         * host and port. A request without an answer ends after a timeout.
+         * Use this instead of the static {@code given()}.
          */
         RequestSpecification spec() {
-            return given().baseUri("http://localhost").port(port);
+            return given().config(RestAssuredConfig.config().httpClient(
+                    HttpClientConfig.httpClientConfig().connectTimeout(TIMEOUT).readTimeout(TIMEOUT)))
+                    .baseUri("http://" + HOST).port(port);
         }
 
         @Override
@@ -73,6 +88,7 @@ final class EmbeddedServletTestSupport {
     static ServerHandle startServer(Consumer<ServletContextHandler> configurator) throws Exception {
         Server server = new Server();
         ServerConnector connector = new ServerConnector(server);
+        connector.setHost(HOST);
         connector.setPort(0);
         server.addConnector(connector);
 
