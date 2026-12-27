@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   build:
-    uses: cuioss/cuioss-organization/.github/workflows/reusable-maven-build.yml@1f142095c016fd3b323e5c155f774f0add812017 # v0.52.0
+    uses: cuioss/cuioss-organization/.github/workflows/reusable-maven-build.yml@491621c7b1098acd8be4f7b0393984600495b936 # v0.54.0
     secrets:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
       OSS_SONATYPE_USERNAME: ${{ secrets.OSS_SONATYPE_USERNAME }}
