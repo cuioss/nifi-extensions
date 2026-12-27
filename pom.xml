@@ -130,7 +130,7 @@
         <!-- CUI-OSS -->
         <!-- The cuioss BOM version, imported below. A literal because this project's parent is
              org.apache.nifi:nifi-extension-bundles - there is no cuioss ancestor to inherit from. -->
-        <version.cui.parent>2.2.1</version.cui.parent>
+        <version.cui.parent>2.3.0</version.cui.parent>
         <!-- Held at the last line for Java 21, which this project supports: cui-http 3.3, which cui-java-bom
              manages, is compiled for Java 25. Goes when the project moves to Java 25. -->
         <version.cui-http>3.2</version.cui-http>
