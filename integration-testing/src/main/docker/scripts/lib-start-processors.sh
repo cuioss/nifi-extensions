@@ -67,6 +67,19 @@ nifi_start_all_processors() {
     [ "$start_code" = "200" ]
 }
 
+# Ask the running NiFi for its version.
+#
+# $1 — a bearer token obtained from nifi_fetch_token.
+# Echoes the version, or "unknown" when NiFi does not tell it.
+nifi_running_version() {
+    local version
+    version=$(curl -sk --max-time 10 -H "Authorization: Bearer $1" \
+        "${NIFI_BASE_URL}/nifi-api/flow/about" 2>/dev/null \
+        | grep -o '"version":"[^"]*"' | cut -d'"' -f4 || true)
+
+    printf '%s' "${version:-unknown}"
+}
+
 # Seconds left until a deadline, capped at an upper bound and floored at 0.
 #
 # Lets every probe and sleep in the wait loops below be limited to the time that is

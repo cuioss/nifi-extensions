@@ -1,50 +1,62 @@
 #!/bin/bash
 
-# Script to verify that both NiFi and Keycloak are using the new certificates
+# Checks the TLS certificate of the test environment. Fails when
+#   - a file is missing or cannot be read,
+#   - the files do not belong together, or
+#   - the certificate ends within the next 30 days.
+#
+# start-keycloak.sh and scripts/deploy-and-start.sh call this before they start anything.
+# Without this check, an expired certificate stops only the browser tests, with the message
+# "fetch failed": Node refuses an expired certificate, Java accepts it.
+#
+# Usage: verify-certificates.sh [directory]
+#   directory   the directory with the files (defaults to docker/certificates)
+#
+# Needs openssl.
 
-# Exit on error
-set -e
+set -euo pipefail
 
-# Define paths
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CERT_DIR="${1:-${SCRIPT_DIR}/../certificates}"
+MINIMUM_DAYS=30
+PASSWORD="password"
 
-# Change to the Docker directory
-cd "${SCRIPT_DIR}"
+fail() {
+    echo "❌ The TLS certificate of the test environment cannot be used:" >&2
+    echo "   $1" >&2
+    echo "   Make a new one with ${SCRIPT_DIR}/generate-certificates.sh and commit the changed files." >&2
+    exit 1
+}
 
-# Check NiFi logs for certificate information
-echo "Checking NiFi logs for certificate information..."
-docker compose logs nifi | grep -i "keystore" || echo "No keystore information found in NiFi logs"
-docker compose logs nifi | grep -i "truststore" || echo "No truststore information found in NiFi logs"
-docker compose logs nifi | grep -i "certificate" || echo "No certificate information found in NiFi logs"
-docker compose logs nifi | grep -i "localhost" || echo "No localhost information found in NiFi logs"
+# Print the fingerprint of a certificate. The arguments tell openssl what to read.
+fingerprint() {
+    openssl x509 "$@" -noout -fingerprint -sha256
+}
 
-echo ""
-echo "---------------------------------------------"
-echo ""
+# Print the fingerprint of the certificate in a PKCS12 file.
+fingerprint_of_store() {
+    openssl pkcs12 -in "$1" -passin "pass:${PASSWORD}" -nokeys 2>/dev/null | fingerprint
+}
 
-# Check Keycloak logs for certificate information
-echo "Checking Keycloak logs for certificate information..."
-docker compose logs keycloak | grep -i "certificate" || echo "No certificate information found in Keycloak logs"
-docker compose logs keycloak | grep -i "key file" || echo "No key file information found in Keycloak logs"
-docker compose logs keycloak | grep -i "https" || echo "No HTTPS information found in Keycloak logs"
-docker compose logs keycloak | grep -i "localhost" || echo "No localhost information found in Keycloak logs"
+cd "${CERT_DIR}"
 
-echo ""
-echo "---------------------------------------------"
-echo ""
+for file in keystore.p12 truststore.p12 localhost.crt localhost.cer localhost.key; do
+    [ -f "${file}" ] || fail "${file} is missing."
+done
 
-# Verify that NiFi is accessible via HTTPS
-echo "Verifying that NiFi is accessible via HTTPS..."
-# Check NiFi HTTPS connectivity
-echo "Checking NiFi HTTPS connectivity..."
-curl -k -s -o /dev/null -w "%{http_code}" https://localhost:9095/nifi/ || echo "Failed to connect to NiFi via HTTPS"
+end_date="$(openssl x509 -in localhost.crt -noout -enddate | cut -d= -f2)" \
+    || fail "localhost.crt cannot be read."
+openssl x509 -in localhost.crt -noout -checkend $((MINIMUM_DAYS * 24 * 60 * 60)) > /dev/null \
+    || fail "It ends on ${end_date}, and it has to be valid for at least ${MINIMUM_DAYS} more days."
 
-# Note: NiFi is now running with HTTPS on port 9095
-echo "NiFi HTTPS service is now enabled on port 9095"
+certificate="$(fingerprint -in localhost.crt)"
+[ "$(fingerprint -inform DER -in localhost.cer)" = "${certificate}" ] \
+    || fail "localhost.cer does not contain the certificate of localhost.crt."
+for store in keystore.p12 truststore.p12; do
+    [ "$(fingerprint_of_store "${store}")" = "${certificate}" ] \
+        || fail "${store} does not contain the certificate of localhost.crt."
+done
+[ "$(openssl pkey -in localhost.key -pubout)" = "$(openssl x509 -in localhost.crt -noout -pubkey)" ] \
+    || fail "localhost.key does not belong to localhost.crt."
 
-# Verify that Keycloak is accessible via HTTPS
-echo "Verifying that Keycloak is accessible via HTTPS..."
-curl -k -s -o /dev/null -w "%{http_code}" https://localhost:9085/ || echo "Failed to connect to Keycloak via HTTPS"
-
-echo ""
-echo "Certificate verification complete."
+echo "✅ The TLS certificate of the test environment is valid until ${end_date}."

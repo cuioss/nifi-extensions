@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # Single entry-point for all pre-integration-test work:
+#   0. Check the TLS certificate
 #   1. Create deploy directory
 #   2. Build + copy NAR via copy-deployment.sh
 #   3. Start containers with docker compose
@@ -17,6 +18,9 @@ DOCKER_DIR="${SCRIPT_DIR}/.."
 PROJECT_ROOT="${PROJECT_ROOT:-$(cd "${DOCKER_DIR}/../../../.." && pwd)}"
 
 cd "${DOCKER_DIR}"
+
+# Step 0: Check the TLS certificate, before the build that takes minutes
+bash "${DOCKER_DIR}/maintenance/verify-certificates.sh"
 
 # Step 1: Create deploy directory
 echo "Creating deploy directory..."

@@ -147,19 +147,19 @@ All scripts are in `src/main/docker/`. They can be run from any directory.
 |Script |Description
 
 |`run-and-deploy.sh`
-|Full startup: always rebuilds NARs (`mvnw package`), copies to deploy dir, starts Keycloak (with health wait), starts NiFi (with health wait)
+|Full startup: always rebuilds NARs (`mvnw package`), copies to deploy dir, then runs `start-nifi.sh`
 
 |`start-nifi.sh`
-|Starts Keycloak first, then NiFi. Waits for both to be healthy (2-minute timeout). Does NOT build/deploy the NAR.
+|Starts Keycloak first, then NiFi. Waits for both to be healthy (2-minute timeout). Does NOT build/deploy the NAR. Always builds the NiFi image and starts NiFi in a new container, see <<nifi-image>>.
 
 |`start-keycloak.sh`
-|Starts Keycloak only and waits for health check via `https://localhost:9086/health/ready` (60-second timeout)
+|Checks the certificate, starts Keycloak only and waits for health check via `https://localhost:9086/health/ready` (60-second timeout). Replaces a running Keycloak that still uses an old certificate.
 
 |`stop-test-container.sh`
-|Runs `docker compose down` to stop and remove all containers
+|Runs `docker compose down -v` to stop and remove all containers and their volumes
 
 |`redeploy-nifi.sh`
-|Rebuilds NAR, copies to deploy dir, restarts NiFi container (`docker compose restart nifi`)
+|Rebuilds NAR, copies to deploy dir, restarts NiFi container (`docker compose restart nifi`). Keeps the container with its image and flow, see <<nifi-image>>.
 
 |`wait-and-start-processors.sh`
 |Waits for NiFi to be ready, then starts all flow processors via the NiFi REST API and verifies the flow pipeline bound to port 7777. Invoked by `start-nifi.sh` and `redeploy-nifi.sh`.
@@ -191,10 +191,10 @@ All scripts are in `src/main/docker/`. They can be run from any directory.
 |Script |Description
 
 |`generate-certificates.sh`
-|Generates self-signed certificates for NiFi (PKCS12) and Keycloak (PEM)
+|Makes a new self-signed certificate for NiFi and Keycloak, see <<certificate>>
 
 |`verify-certificates.sh`
-|Validates certificate files and their usage
+|Checks that the certificate files belong together and that the certificate does not end within the next 30 days. The scripts that start the containers call it first.
 
 |`verify-login.sh`
 |Tests NiFi authentication flow
@@ -210,17 +210,16 @@ All scripts are in `src/main/docker/`. They can be run from any directory.
 src/main/docker/
 ├── Dockerfile                     # NiFi container (based on apache/nifi:2.13.0)
 ├── docker-compose.yml             # NiFi + Keycloak orchestration
-├── certificates/                  # Generated TLS certificates
+├── certificates/                  # The TLS certificate of NiFi and Keycloak
 │   ├── keystore.p12              #   NiFi keystore
 │   ├── truststore.p12            #   NiFi truststore
-│   ├── localhost.cer             #   Keycloak certificate (DER)
+│   ├── localhost.cer             #   Certificate (DER)
 │   ├── localhost.crt             #   Keycloak certificate (PEM)
 │   └── localhost.key             #   Keycloak private key
-├── nifi/conf/                     # NiFi configuration (copied into container)
+├── nifi/conf/                     # NiFi configuration (part of the NiFi image)
 │   ├── nifi.properties           #   Main config (HTTPS on 8443)
 │   ├── login-identity-providers.xml  # SingleUser: testUser/drowssap
 │   ├── authorizers.xml           #   SingleUser authorizer
-│   ├── keystore.p12 / truststore.p12 # TLS keystores
 │   ├── flow.json / flow.json.gz  #   Pre-configured flow (JSON source + gzipped; the .gz is what NiFi loads)
 │   ├── cui-nifi-extensions.properties  #   CUI extension static configuration
 │   ├── test-jwks.json             #   JWKS test data for validation tests
@@ -233,8 +232,8 @@ src/main/docker/
 │   ├── deploy-and-start.sh       #   Pre-integration-test: stage NARs + start containers + wait
 │   ├── wait-for-containers.sh    #   Readiness: containers → NiFi API → processor start → flow pipeline → JWT issuer
 │   └── stop-containers.sh        #   Post-integration-test: stop containers
-├── run-and-deploy.sh             # Full build + start (always rebuilds NARs)
-├── start-nifi.sh                 # Start Keycloak + NiFi
+├── run-and-deploy.sh             # Full build + start (always rebuilds NARs and NiFi image)
+├── start-nifi.sh                 # Start Keycloak + NiFi (always rebuilds NiFi image)
 ├── start-keycloak.sh             # Start Keycloak only
 ├── stop-test-container.sh        # Stop all containers
 ├── redeploy-nifi.sh              # Rebuild + restart NiFi (always rebuilds NARs)
@@ -264,6 +263,17 @@ src/main/docker/
 
 This rebuilds the NAR, copies it to the deploy directory, and restarts the NiFi container.
 
+[[nifi-image]]
+=== Changes to the NiFi Image
+
+The NiFi version, the flow, the files in `nifi/conf/` and the certificate are part of the NiFi image.
+After a change to one of them, run `run-and-deploy.sh`, or `start-nifi.sh` if the NAR files are up to date.
+`redeploy-nifi.sh` is not enough: it restarts the present container, which keeps its old image.
+
+Both start scripts build the image and replace the NiFi container.
+NiFi then has the flow and the settings of the checkout, and what was changed in the NiFi UI is lost.
+When NiFi is up, the scripts print the version that it reports.
+
 === Testing the Processor
 
 1. Open NiFi at https://localhost:9095/nifi/ and log in with `testUser` / `drowssap`
@@ -285,7 +295,7 @@ curl -sk -X POST https://localhost:9085/realms/oauth_integration_tests/protocol/
 When running via Maven (`./mvnw verify -Pintegration-tests -pl integration-testing -am`), the lifecycle is:
 
 1. **Maven reactor** builds the root POM and `integration-testing`. `-am` adds only the root POM: `integration-testing` depends on no other module of the project, so the reactor does not build the NAR files.
-2. **`deploy-and-start.sh`** (pre-integration-test phase) calls `copy-deployment.sh --skip-build`, which runs the nested build of the two NAR modules when a NAR file is missing and copies both NAR files to the deploy dir. It then starts the Docker containers (NiFi starts once Keycloak is healthy) and runs `wait-for-containers.sh`, which waits for the containers, the NiFi API, the flow pipeline and a healthy JWT issuer.
+2. **`deploy-and-start.sh`** (pre-integration-test phase) checks the certificate and calls `copy-deployment.sh --skip-build`, which runs the nested build of the two NAR modules when a NAR file is missing and copies both NAR files to the deploy dir. It then starts the Docker containers (NiFi starts once Keycloak is healthy) and runs `wait-for-containers.sh`, which waits for the containers, the NiFi API, the flow pipeline and a healthy JWT issuer.
 3. **Failsafe** runs all IT classes with **parallel class execution** (3 concurrent threads)
 4. **`cleanup-containers`** (post-integration-test phase) collects logs and stops containers
 
@@ -304,19 +314,40 @@ The nested build in `copy-deployment.sh` covers only the two NAR modules and the
 * **Maven path** (`deploy-and-start.sh`): passes `--skip-build`. The outer reactor does not build the NAR files, so on a clean checkout the nested build runs; it is skipped when an earlier build left both NAR files in place.
 * **Standalone path** (`run-and-deploy.sh`, `redeploy-nifi.sh`): always rebuilds to pick up code changes
 
+[[certificate]]
 == Certificate Configuration
 
-Self-signed certificates for localhost with 1-year validity:
+NiFi and Keycloak share one self-signed certificate for `localhost`, `nifi` and `keycloak`.
+Its files are in `src/main/docker/certificates/`:
 
 * *NiFi*: PKCS12 format (`keystore.p12`, `truststore.p12`), password: `password`
 * *Keycloak*: PEM format (`localhost.crt`, `localhost.key`)
+* *Tests*: the Java tests trust `truststore.p12`, the browser tests trust `localhost.crt` (`NODE_EXTRA_CA_CERTS`)
 
-Certificates are checked into the repository. Regenerate if needed:
+The files are checked into the repository, so everybody knows the private key.
+Use the certificate only for this test environment, and do not add it to the trusted certificates of your computer.
+
+=== Renewing the Certificate
+
+This command checks the files and shows the end date:
+
+[source,bash]
+----
+./integration-testing/src/main/docker/maintenance/verify-certificates.sh
+----
+
+The scripts that start the containers do the same check first.
+From 30 days before the end date on, they stop with a message, and so do the integration and browser tests in CI.
+Then make a new certificate and commit the changed files:
 
 [source,bash]
 ----
 ./integration-testing/src/main/docker/maintenance/generate-certificates.sh
 ----
+
+The script needs `keytool` from the JDK and `openssl`.
+The new certificate is valid for 825 days, because macOS refuses certificates that are valid for longer.
+Containers that are running get the new certificate with `run-and-deploy.sh`.
 
 == Troubleshooting
 
@@ -356,7 +387,7 @@ docker compose -f integration-testing/src/main/docker/docker-compose.yml logs ke
 |Stop other services using those ports, or check with `lsof -i :9095` (also check `:9443` for the gateway HTTPS listener and `:7777` for the flow pipeline)
 
 |NiFi fails to start
-|Check logs; ensure certificates exist in `nifi/conf/`; run `debug-containers.sh`
+|Check logs; check the certificate with `maintenance/verify-certificates.sh`; run `debug-containers.sh`
 
 |Keycloak health check fails
 |Verify port 9086 is reachable: `curl -k https://localhost:9086/health/ready`
@@ -365,7 +396,10 @@ docker compose -f integration-testing/src/main/docker/docker-compose.yml logs ke
 |Run `debug-nar-deployment.sh`; verify `target/nifi-deploy/` contains both NAR files (`nifi-cuioss-api-nar` and `nifi-cuioss-nar`)
 
 |Certificate errors in browser
-|Expected with self-signed certs — accept the warning. Regenerate with `maintenance/generate-certificates.sh` if expired.
+|Expected with self-signed certs — accept the warning.
+
+|A start script or a test run stops with "The TLS certificate of the test environment cannot be used"
+|The certificate ends soon, or its files do not belong together. See <<certificate>>.
 |===
 
 == See Also

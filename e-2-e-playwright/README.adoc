@@ -91,7 +91,7 @@ Tests require a running NiFi + Keycloak environment:
 ./integration-testing/src/main/docker/stop-test-container.sh
 ----
 
-The `run-and-deploy.sh` script builds the NAR file, starts Keycloak (with health check), then starts NiFi.
+The `run-and-deploy.sh` script builds the NAR files, starts Keycloak (with health check), then builds the NiFi image and starts NiFi in a new container.
 Once running, NiFi is available at `https://localhost:9095/nifi` and Keycloak at `https://localhost:9085`.
 
 == Running Tests

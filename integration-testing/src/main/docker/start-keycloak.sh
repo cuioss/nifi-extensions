@@ -21,6 +21,13 @@ check_keycloak_health() {
     curl -k -f -s https://localhost:9086/health/ready > /dev/null 2>&1
 }
 
+# Function to check if Keycloak uses the certificate of this checkout.
+# Keycloak reads the file when it starts. After a renewal, a running Keycloak still has the
+# old certificate, which a new NiFi container and the tests do not trust.
+uses_current_certificate() {
+    curl -s -o /dev/null --cacert certificates/localhost.crt https://localhost:9085/
+}
+
 # Function to wait for Keycloak with improved instrumentation
 wait_for_keycloak() {
     local max_attempts=60
@@ -68,18 +75,22 @@ wait_for_keycloak() {
 
 # Main execution
 main() {
+    ./maintenance/verify-certificates.sh
+
     echo "🔑 Starting Keycloak..."
     echo "  HTTPS: https://localhost:9085"
     echo "  Health: https://localhost:9086/health"
     
     # Check if Keycloak is already running
     if check_keycloak_health; then
-        echo "✅ Keycloak is already running and healthy!"
-        return 0
-    fi
-    
+        if uses_current_certificate; then
+            echo "✅ Keycloak is already running and healthy!"
+            return 0
+        fi
+        echo "🔁 Keycloak still uses an old certificate, replacing the container..."
+        docker compose up -d --force-recreate keycloak
     # Start Keycloak if not running
-    if ! docker compose ps keycloak 2>/dev/null | grep -q "Up"; then
+    elif ! docker compose ps keycloak 2>/dev/null | grep -q "Up"; then
         echo "🐳 Starting Keycloak container..."
         docker compose up -d keycloak
     else

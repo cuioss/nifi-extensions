@@ -162,4 +162,5 @@ cd integration-testing/src/main/docker/nifi/conf
 gzip -c flow.json > flow.json.gz
 ----
 
-Restart the NiFi container after changes.
+The flow is part of the NiFi image.
+Run `./integration-testing/src/main/docker/start-nifi.sh` after changes: it builds the image and starts NiFi in a new container.

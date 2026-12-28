@@ -96,7 +96,7 @@ State of 28 December 2026.
 Each finding named here has a note *Since the review*.
 What stands before this note still describes commit `35bcb05`.
 
-Five findings are fixed, and thirteen are partly fixed:
+Eight findings are fixed, and sixteen are partly fixed:
 
 [cols="2,4,4"]
 |===
@@ -108,6 +108,14 @@ Five findings are fixed, and thirteen are partly fixed:
 
 | xref:code-review-ui.adoc#_ui_119[UI-119], MAJOR, fixed
 | Test requests of the UI only go to the host and port of the selected gateway, and token requests only to its issuers.
+| Nothing.
+
+| xref:build-ci-container-review.adoc#_bld_103[BLD-103], MAJOR, fixed
+| The start scripts always build the NiFi image and start NiFi in a new container, so the present flow and settings are used.
+| Nothing.
+
+| xref:build-ci-container-review.adoc#_bld_104[BLD-104], MAJOR, fixed
+| The new test certificate is valid until 1 April 2029. The start scripts and the test lanes stop with a clear message 30 days before the end date.
 | Nothing.
 
 | xref:code-review-rest-gateway.adoc#_gw_116[GW-116], MINOR, fixed
@@ -122,6 +130,10 @@ Five findings are fixed, and thirteen are partly fixed:
 | A user who may only read other components no longer sees the routes of the configuration file.
 | Nothing.
 
+| xref:build-ci-container-review.adoc#_bld_108[BLD-108], MINOR, fixed
+| The certificate script works on macOS, and a step that fails leaves the old files alone. A test runs it regularly.
+| Nothing.
+
 | xref:security-review.adoc#_sec_116[SEC-116], MAJOR
 | The job that runs Maven and npm has no key for publishing any more, and the job that has the keys starts neither.
 | npm packages can still change the files that are published.
@@ -133,6 +145,10 @@ Five findings are fixed, and thirteen are partly fixed:
 | xref:build-ci-container-review.adoc#_bld_115[BLD-115], MINOR
 | A release waits until Maven Central has accepted the files. The tag and the GitHub release come only after that.
 | The runbook does not check that both NAR files can be downloaded.
+
+| xref:build-ci-container-review.adoc#_bld_125[BLD-125], MINOR
+| The comment with a second NiFi service and the certificate check that never ran are gone.
+| The other contradictions between the documents.
 
 | xref:security-review.adoc#_sec_109[SEC-109], MINOR
 | The documentation warns that values from outside are not safe for SQL, commands or web pages.
@@ -170,6 +186,14 @@ Five findings are fixed, and thirteen are partly fixed:
 | The error reference says that Jetty refuses some requests itself, with an HTML page.
 | The other differences and the missing causes.
 
+| xref:documentation-review.adoc#_doc_123[DOC-123], MINOR
+| The documents say which script takes a changed flow into NiFi, and how to see the end date of the certificate.
+| The other lines of the table.
+
+| xref:build-ci-container-review.adoc#_bld_126[BLD-126], INFO
+| The files of the test certificate exist only once.
+| The other unused files and settings.
+
 | xref:documentation-review.adoc#_doc_140[DOC-140], INFO
 | The reference describes the limits for paths, query values and headers.
 | The other smaller points.
@@ -190,11 +214,10 @@ GitHub knows the version of cui-http since `pom.xml` names it (#752).
 === Where to start
 
 The order is a suggestion.
-It puts two deadlines first, then small changes with a large effect.
+It puts a deadline first, then small changes with a large effect.
 
 . *Has a deadline*
 * The key that signs all releases and snapshots expires on 3 February 2027. After that, nothing can be published (xref:security-review.adoc#_sec_125[SEC-125]).
-* The test certificate expires on 5 March 2027. After that, no code change can be merged (xref:build-ci-container-review.adoc#_bld_104[BLD-104]).
 . *Small change, large effect*
 * Run no npm in the jobs that build what is published. A harmful package can no longer take the keys, but it can still change the files. The other steps that close this gap are named in xref:security-review.adoc#_sec_116[SEC-116].
 * Refuse to start with unknown or empty access rules (xref:code-review-rest-gateway.adoc#_gw_104[GW-104]).
@@ -220,7 +243,7 @@ It puts two deadlines first, then small changes with a large effect.
 * Does a route belong to certain issuers (xref:security-review.adoc#_sec_101[SEC-101])?
 * How should the UI save and restart (xref:code-review-ui.adoc#_ui_102[UI-102], xref:code-review-ui.adoc#_ui_106[UI-106], xref:code-review-ui.adoc#_ui_115[UI-115])?
 . *Before larger changes*
-* Make sure that the documented test commands build the present code (xref:build-ci-container-review.adoc#_bld_101[BLD-101], xref:build-ci-container-review.adoc#_bld_102[BLD-102], xref:build-ci-container-review.adoc#_bld_103[BLD-103]). Otherwise a repair is "proven" with old code.
+* Make sure that the documented test commands build the present code (xref:build-ci-container-review.adoc#_bld_101[BLD-101], xref:build-ci-container-review.adoc#_bld_102[BLD-102]). Otherwise a repair is "proven" with old code.
 * Repair the tests that cannot fail (xref:test-quality-java.adoc#_tqj_101[TQJ-101], xref:test-quality-java.adoc#_tqj_103[TQJ-103], xref:test-quality-js-e2e-integration.adoc#_tqf_101[TQF-101], xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102]), and add tests with real tokens (xref:test-quality-java.adoc#_tqj_102[TQJ-102]). Without them, nobody notices if a repair breaks something else.
 . *For users*
 * Correct the quick start (xref:documentation-review.adoc#_doc_101[DOC-101]), and the place where the page of the JWT processor saves issuers (xref:code-review-ui.adoc#_ui_101[UI-101]).
@@ -245,7 +268,7 @@ It puts two deadlines first, then small changes with a large effect.
 |===
 
 The numbers are those of the review.
-Two MAJOR and three MINOR findings are fixed by now, and two MAJOR, ten MINOR and one INFO finding are partly fixed, see <<_done,Done since the review>>.
+Four MAJOR and four MINOR findings are fixed by now, and two MAJOR, twelve MINOR and two INFO findings are partly fixed, see <<_done,Done since the review>>.
 
 xref:follow-up-august-2026.adoc[What became of the August findings] shows the state of all 119 findings of the review of 15 August 2026.
 
@@ -311,6 +334,9 @@ For the repair of xref:code-review-rest-gateway.adoc#_gw_129[GW-129] and xref:co
 The tests noticed all 16 mistakes that were built in.
 For the repair of xref:code-review-ui.adoc#_ui_119[UI-119] and xref:security-review.adoc#_sec_123[SEC-123], also on that day, the requests were tried with a real NiFi and Keycloak as well.
 The tests noticed all 17 mistakes that were built in.
+For the repair of xref:build-ci-container-review.adoc#_bld_103[BLD-103], xref:build-ci-container-review.adoc#_bld_104[BLD-104] and xref:build-ci-container-review.adoc#_bld_108[BLD-108], again on that day, the certificate was renewed while NiFi and Keycloak were running.
+After the next start, both used the new one.
+The tests noticed all 19 mistakes that were built into the two certificate scripts for a trial.
 
 === Limits
 
