@@ -95,7 +95,7 @@ State of 28 December 2026.
 Each finding named here has a note *Since the review*.
 What stands before this note still describes commit `35bcb05`.
 
-One finding is fixed, and thirteen are partly fixed:
+One finding is fixed, and fourteen are partly fixed:
 
 [cols="2,4,4"]
 |===
@@ -116,6 +116,10 @@ One finding is fixed, and thirteen are partly fixed:
 | xref:test-quality-java.adoc#_tqj_101[TQJ-101], MAJOR
 | New tests fail if the gateway stops checking the path, the query values or the header values, or if it uses a weaker preset.
 | Most of the 226 attack cases still pass without any check.
+
+| xref:code-review-ui.adoc#_ui_119[UI-119], MAJOR
+| A test request only goes to the selected gateway, and to no other host or port.
+| A token request can still go to another port of the identity provider.
 
 | xref:build-ci-container-review.adoc#_bld_115[BLD-115], MINOR
 | A release waits until Maven Central has accepted the files. The tag and the GitHub release come only after that.
@@ -192,7 +196,7 @@ It puts two deadlines first, then small changes with a large effect.
 * The test for key addresses in the UI can block NiFi's web interface (xref:security-review.adoc#_sec_115[SEC-115]).
 * A YAML file with an unexpected shape can keep NiFi from starting (xref:code-review-jwt-core.adoc#_core_108[CORE-108]).
 . *Rights and access rules in the UI*
-* A NiFi user who may only view a processor can send requests that count as local (xref:code-review-ui.adoc#_ui_116[UI-116]), and can reach other services on the NiFi host (xref:code-review-ui.adoc#_ui_119[UI-119]). For the test of key addresses, any NiFi login is enough (xref:code-review-ui.adoc#_ui_147[UI-147]).
+* A NiFi user who may only view a processor can send requests that count as local (xref:code-review-ui.adoc#_ui_116[UI-116]), and can reach other ports of the identity provider (xref:code-review-ui.adoc#_ui_119[UI-119]). For the test of key addresses, any NiFi login is enough (xref:code-review-ui.adoc#_ui_147[UI-147]).
 * The UI confirms changes of access rules that did not happen, or brings old rules back (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_128[UI-128], xref:code-review-ui.adoc#_ui_148[UI-148]).
 . *Needs a decision*
 * Should local requests pass without a token by default (xref:code-review-rest-gateway.adoc#_gw_105[GW-105])?
@@ -225,7 +229,7 @@ It puts two deadlines first, then small changes with a large effect.
 |===
 
 The numbers are those of the review.
-One MINOR finding is fixed by now, and three MAJOR, nine MINOR and one INFO finding are partly fixed, see <<_done,Done since the review>>.
+One MINOR finding is fixed by now, and four MAJOR, nine MINOR and one INFO finding are partly fixed, see <<_done,Done since the review>>.
 
 xref:follow-up-august-2026.adoc[What became of the August findings] shows the state of all 119 findings of the review of 15 August 2026.
 

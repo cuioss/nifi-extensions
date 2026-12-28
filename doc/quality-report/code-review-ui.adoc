@@ -4,7 +4,7 @@
 
 Scope: `nifi-cuioss-ui`, that is the servlets under `src/main/java` and the browser part under `src/main/webapp`, reviewed at commit `35bcb05`.
 How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
-The note *Since the review* in <<_ui_121,UI-121>> shows the state of 27 December 2026.
+The notes *Since the review* in <<_ui_119,UI-119>> and <<_ui_121,UI-121>> show the state of 28 December 2026.
 
 Short names used below:
 
@@ -361,10 +361,11 @@ Refuse components that are not a gateway.
 Describe that `local-only` includes the users of the NiFi UI.
 
 [[_ui_119]]
-=== UI-119 — The target checks of the tester can be bypassed, so other services on the NiFi host can be reached
+=== UI-119 — The target checks of the tester can be bypassed, so other services on the NiFi host can be reached (partly fixed)
 
 * Severity: MAJOR | Category: security (server-side request forgery) | Evidence: executed (another local service, token request), source (management server)
 * Location: GPS `:344-367`, `:799-801`, `:864-873`, `:1150-1162`
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 The servlet joins the address of a test request from the host, the port and the path of the user.
 It does not check that the path starts with a slash, and the check that follows looks only at the host.
@@ -382,6 +383,14 @@ If the gateway uses TLS, only services with a certificate that the JVM trusts ca
 
 *Recommendation:* require a leading slash, build the address from its parts instead of joining text, and compare scheme, host and port before the request is sent.
 Check the type of the component as well: the port comes from a property that a component of any type can have (executed).
+
+*Since the review:* a test request only goes to the gateway of the selected processor.
+The servlet compares the host and the port of the complete address with those of the gateway, and answers a path that changes one of them with 400 (executed).
+
+Still open:
+
+* For token requests, only the host is compared, not the scheme and the port.
+* The type of the component is not checked. So a user who may give any component a property with the name of the gateway's port can still choose the port.
 
 [[_ui_127]]
 === UI-127 — The UI does not notice changes by other users and silently restores old access rules

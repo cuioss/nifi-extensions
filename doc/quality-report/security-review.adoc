@@ -34,7 +34,7 @@ Eight points deserve attention first:
 * *Overload:* clients with ordinary rights, or without any on an anonymous route, can stop the gateway with few requests (<<_sec_102,SEC-102>>, xref:code-review-rest-gateway.adoc#_gw_108[GW-108], xref:code-review-rest-gateway.adoc#_gw_109[GW-109], xref:code-review-rest-gateway.adoc#_gw_130[GW-130], xref:code-review-rest-gateway.adoc#_gw_134[GW-134]).
 * *`local-only`* is treated as proof of trust. But proxies on the same host, users of the NiFi UI, web pages and every flow in the same NiFi can produce "local" requests (xref:code-review-rest-gateway.adoc#_gw_105[GW-105], xref:code-review-ui.adoc#_ui_116[UI-116], <<_sec_104,SEC-104>>), and required roles are not checked for them (xref:code-review-rest-gateway.adoc#_gw_106[GW-106]).
 * *Silent mistakes:* errors in access rules, audience and schema are accepted without a message (xref:code-review-rest-gateway.adoc#_gw_104[GW-104], xref:code-review-jwt-core.adoc#_core_104[CORE-104], xref:code-review-rest-gateway.adoc#_gw_113[GW-113], <<_sec_110,SEC-110>>), and settings from several sources can cancel each other (<<_sec_103,SEC-103>>, <<_sec_117,SEC-117>>).
-* *The configuration UI* confirms changes of access rules that did not happen (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_128[UI-128]) and overwrites rules without a warning (xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_148[UI-148]). Through it, users with few rights can reach other services of the NiFi host (xref:code-review-ui.adoc#_ui_119[UI-119]) and block NiFi's web interface (<<_sec_115,SEC-115>>).
+* *The configuration UI* confirms changes of access rules that did not happen (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_128[UI-128]) and overwrites rules without a warning (xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_148[UI-148]). Through it, users with few rights can block NiFi's web interface (<<_sec_115,SEC-115>>). At the reviewed commit, they could also reach other services of the NiFi host (xref:code-review-ui.adoc#_ui_119[UI-119]); this has been fixed since.
 * *Withdrawn keys:* if the identity provider cannot be reached, or if a single download stops half-way, a stolen key stays valid without limit (xref:code-review-jwt-core.adoc#_core_106[CORE-106], <<_sec_114,SEC-114>>).
 * *The log* is no reliable evidence. Clients can write forged lines into it (xref:code-review-jwt-core.adoc#_core_105[CORE-105], xref:code-review-rest-gateway.adoc#_gw_135[GW-135]) and push out older entries (<<_sec_113,SEC-113>>), it does not say who sent an accepted request (<<_sec_107,SEC-107>>), and NiFi never shows the warnings of this project (<<_sec_120,SEC-120>>).
 * *The release:* npm packages run next to the files that are published (<<_sec_116,SEC-116>>), and no change needs a second person (<<_sec_124,SEC-124>>). At the reviewed commit, the keys for publishing lay there as well; this has been fixed since.
@@ -79,7 +79,7 @@ Eight points deserve attention first:
 
 | Browser → servlets of the UI
 | NiFi login, protection against cross-site requests by NiFi, right to read the component
-| Three endpoints without a permission check (xref:code-review-ui.adoc#_ui_147[UI-147]), viewers reach `local-only` routes and other services of the NiFi host (xref:code-review-ui.adoc#_ui_116[UI-116], xref:code-review-ui.adoc#_ui_119[UI-119]) and see routes of other teams (<<_sec_123,SEC-123>>), blocked web threads (<<_sec_115,SEC-115>>)
+| Three endpoints without a permission check (xref:code-review-ui.adoc#_ui_147[UI-147]), viewers reach `local-only` routes (xref:code-review-ui.adoc#_ui_116[UI-116]) and other ports of the identity provider (xref:code-review-ui.adoc#_ui_119[UI-119]) and see routes of other teams (<<_sec_123,SEC-123>>), blocked web threads (<<_sec_115,SEC-115>>)
 
 | UI → settings in NiFi
 | Right to change the component, revision number of NiFi
@@ -347,8 +347,8 @@ While a request is checked, 9 of 15 end closed; for mistakes in the settings it 
 | Required roles and scopes are not checked, although the answer contains a field `authorized` (xref:code-review-ui.adoc#_ui_122[UI-122]).
 
 | "SSRF-protected" test requests (`gateway.adoc:169`, `configuration.adoc:689`, `nifi-cuioss-ui/README.adoc:25`)
-| no
-| Any HTTP service on the NiFi host can be reached (xref:code-review-ui.adoc#_ui_119[UI-119]).
+| yes, since 28 December 2026
+| At the reviewed commit, any HTTP service on the NiFi host could be reached (xref:code-review-ui.adoc#_ui_119[UI-119]).
 
 | Private addresses are blocked for the key download (`configuration.adoc:49`)
 | yes, by default

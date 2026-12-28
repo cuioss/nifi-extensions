@@ -771,7 +771,7 @@ Each property was tried at the gateway, with all others left strict (executed):
 |===
 
 The Endpoint Tester of the UI follows the property for `;`, so it can test a route whose path contains one.
-The other three make no difference there, because the tester checks only the path.
+The other three make no difference there: the tester refuses every query, as before, and leaves the headers to the gateway.
 
 The other new rules are fixed, even in the preset `lenient()`: those for `..`, for U+2028 and for a malformed `Forwarded` header (executed).
 For `%2F` and `%5C` in a path there is a setting as well (`allowEncodedPathSeparators`), but in the gateway it has no effect, because Jetty refuses such a path first (executed).

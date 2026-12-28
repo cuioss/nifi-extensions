@@ -39,7 +39,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.ConnectException;
-import java.net.URI;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -1000,16 +999,28 @@ class GatewayProxyServletTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"@evil.example/", ";@evil.example/", ";x=1/api/cars"})
-        @DisplayName("Should send nothing to another target if the gateway accepts path parameters")
-        void shouldStillCheckTheTarget(String path) {
+        @ValueSource(strings = {
+                "@evil.example/", ";@evil.example/", ";x=1/api/cars",
+                "0/api/cars", "@localhost:8080/api/cars", "@127.0.0.1:8080/api;x=1", "api/cars"})
+        @DisplayName("Should send nothing to another host or port, even if the gateway accepts path parameters")
+        void shouldSendOnlyToTheSelectedGateway(String path) {
             processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
 
             sendTestRequest(path)
                     .statusCode(400)
-                    .body("error", equalTo("Only localhost targets allowed"));
+                    .body("error", equalTo("The path must start with '/'"));
 
             assertNull(sentTestRequest.get(), "No request should be sent");
+        }
+
+        @Test
+        @DisplayName("Should refuse a query even if the gateway accepts path parameters")
+        void shouldRefuseQuery() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            sendTestRequest("/api/cars?color=red").statusCode(400);
+
+            assertNull(sentTestRequest.get(), "The gateway should not get the request");
         }
 
         @Test
@@ -1045,73 +1056,6 @@ class GatewayProxyServletTest {
                     .then()
                     .statusCode(400)
                     .body("error", containsString("Matrix parameter"));
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // SSRF protection (static method — pure unit tests)
-    // -----------------------------------------------------------------------
-
-    @Nested
-    @DisplayName("SSRF protection")
-    class SsrfProtection {
-
-        @Test
-        @DisplayName("Should allow localhost")
-        void shouldAllowLocalhost() {
-            assertTrue(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://localhost:9443/config")));
-        }
-
-        @Test
-        @DisplayName("Should allow 127.0.0.1")
-        void shouldAllow127001() {
-            assertTrue(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://127.0.0.1:9443/config")));
-        }
-
-        @Test
-        @DisplayName("Should allow IPv6 loopback")
-        void shouldAllowIpv6Loopback() {
-            assertTrue(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://[::1]:9443/config")));
-        }
-
-        @Test
-        @DisplayName("Should reject external hosts")
-        void shouldRejectExternalHosts() {
-            assertFalse(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://evil.com:9443/config")));
-        }
-
-        @Test
-        @DisplayName("Should reject internal network IPs")
-        void shouldRejectInternalNetworkIps() {
-            assertFalse(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://192.168.1.1:9443/config")));
-        }
-
-        @Test
-        @DisplayName("Should reject URI with null host")
-        void shouldRejectNullHost() {
-            assertFalse(GatewayProxyServlet.isLocalhostTarget(URI.create("/config")));
-        }
-
-        @Test
-        @DisplayName("Should reject bracketed non-loopback IPv6")
-        void shouldRejectBracketedNonLoopbackIpv6() {
-            // startsWith('[') && endsWith(']') is true, but the normalized host is not a loopback.
-            assertFalse(GatewayProxyServlet.isLocalhostTarget(URI.create("http://[fe80::1]:9443/x")));
-        }
-
-        @ParameterizedTest(name = "{0}")
-        @ValueSource(strings = {"LOCALHOST", "LocalHost", "localHOST"})
-        @DisplayName("Should allow localhost regardless of case, matching the sibling host guards")
-        void shouldAllowLocalhostCaseInsensitively(String host) {
-            // Host components are case-insensitive; extractHost and isAllowedTokenEndpointHost
-            // both lowercase before comparing, so this guard must agree with them.
-            assertTrue(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://" + host + ":9443/config")));
         }
     }
 

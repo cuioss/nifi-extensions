@@ -70,7 +70,7 @@ import java.util.stream.Collectors;
  * </ul>
  *
  * <p><strong>Security:</strong> Whitelist-based path validation for GET requests.
- * SSRF protection for test requests (only localhost targets allowed).
+ * SSRF protection for test requests (they only go to the gateway of the selected processor).
  *
  * @see <a href="https://github.com/cuioss/nifi-extensions/tree/main/doc/reference/configuration.adoc">Configuration Reference</a>
  */
@@ -367,10 +367,10 @@ public class GatewayProxyServlet extends HttpServlet {
         String targetUrl = endpoint.protocol() + "://localhost:" + endpoint.port() + path;
 
         // SSRF protection
-        if (!isLocalhostTarget(URI.create(targetUrl))) {
+        if (!isGatewayTarget(URI.create(targetUrl), endpoint)) {
             LOGGER.warn(UILogMessages.WARN.SSRF_BLOCKED, LogSanitizer.forLog(targetUrl));
             sendErrorResponse(resp, HttpServletResponse.SC_BAD_REQUEST,
-                    "Only localhost targets allowed");
+                    "The path must start with '/'");
             return;
         }
 
@@ -1155,18 +1155,17 @@ public class GatewayProxyServlet extends HttpServlet {
         return array;
     }
 
-    static boolean isLocalhostTarget(URI uri) {
-        String host = uri.getHost();
-        if (host == null) return false;
-        // URI.getHost() returns brackets for IPv6, e.g. "[::1]"
-        String bracketStripped = host.startsWith("[") && host.endsWith("]")
-                ? host.substring(1, host.length() - 1) : host;
-        // Host components are case-insensitive; lowercase before comparing so this guard
-        // agrees with the file's other two host checks (extractHost, isAllowedTokenEndpointHost).
-        String normalizedHost = bracketStripped.toLowerCase(Locale.ROOT);
-        return "localhost".equals(normalizedHost)
-                || "127.0.0.1".equals(normalizedHost)
-                || "::1".equals(normalizedHost);
+    /**
+     * Checks that a test request goes to the gateway of the selected processor. The path is the text of
+     * the user. If it does not start with a slash, it can change the host or the port of the address:
+     * {@code localhost:9443} becomes another target with {@code @other-host/} and with {@code 0/}.
+     *
+     * @param target   the complete address of the test request
+     * @param endpoint the gateway of the selected processor
+     * @return {@code true} if host and port are those of the gateway
+     */
+    private static boolean isGatewayTarget(URI target, GatewayEndpoint endpoint) {
+        return ("localhost:" + endpoint.port()).equals(target.getRawAuthority());
     }
 
     private void writeJsonResponse(HttpServletResponse resp, int status, JsonObject json) {

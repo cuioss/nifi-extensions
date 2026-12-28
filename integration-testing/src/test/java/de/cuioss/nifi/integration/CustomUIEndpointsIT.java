@@ -26,6 +26,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.net.ssl.SSLContext;
 import java.net.URI;
@@ -456,20 +458,19 @@ class CustomUIEndpointsIT {
                     .statusCode(200);
         }
 
-        @Test
-        @DisplayName("should enforce SSRF protection on gateway test endpoint")
-        void gatewayTestSsrfProtection() {
-            // The @-sign in the path creates a URI where the host changes:
-            // http://localhost:<port>@evil.example.com/steal
-            // URI parser interprets "localhost:<port>" as userinfo and
-            // "evil.example.com" as the actual host — a classic SSRF bypass attempt.
+        @ParameterizedTest
+        @ValueSource(strings = {"@evil.example.com/steal", "@localhost:8443/nifi/", "0/api/data"})
+        @DisplayName("should send a test request only to the host and port of the gateway")
+        void gatewayTestSsrfProtection(String path) {
+            // The path is appended to http://localhost:<port>. With an @-sign, the URI parser takes
+            // "localhost:<port>" as user info and what follows as the host. Digits change the port.
             given().spec(gatewayAuthSpec)
-                    .body("""
-                            {"path":"@evil.example.com/steal","method":"GET"}""")
+                    .body(Map.of("path", path, "method", "GET"))
                     .when()
                     .post("/nifi-api/processors/jwt/gateway/test")
                     .then()
-                    .statusCode(400);
+                    .statusCode(400)
+                    .body("error", equalTo("The path must start with '/'"));
         }
 
         @Test

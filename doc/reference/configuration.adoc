@@ -337,8 +337,10 @@ values of a request with the strict preset of
 https://github.com/cuioss/cui-http[cui-http]. It does not check:
 
 * the names of query parameters and headers
-* headers that carry credentials, such as `Authorization` and `Cookie`, because they never reach the flow
+* the values of eight headers for credentials, because these headers never reach the flow: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `API-Key`, `X-API-Token` and `X-Auth-Token`
 * further values of a repeated query parameter, because only the first one reaches the flow
+
+Every other header is checked and reaches the flow, also if it carries a credential.
 
 A request that breaks a rule is answered with 400, and the `detail` of the answer names the
 reason. The log entry `REST-109` is more precise. It names the part of the request and what
@@ -783,7 +785,7 @@ The Custom UI backend provides REST endpoints shared by both processors:
 
 |`/nifi-api/processors/jwt/gateway/config` |GET |Retrieves current route configuration
 |`/nifi-api/processors/jwt/gateway/metrics` |GET |Retrieves metrics from the gateway `/metrics` endpoint (see link:metrics-api.adoc[Metrics API])
-|`/nifi-api/processors/jwt/gateway/test` |POST |Sends test requests to the gateway (SSRF-protected)
+|`/nifi-api/processors/jwt/gateway/test` |POST |Sends a test request to the gateway of the processor, and to no other host or port. The path has to start with `/` and must not contain a query
 |`/nifi-api/processors/jwt/gateway/token-fetch` |POST |Proxies an OAuth token request to the IDP
 |`/nifi-api/processors/jwt/gateway/discover-token-endpoint` |POST |Fetches OIDC discovery for the token endpoint
 |`/nifi-api/processors/jwt/gateway/health` |GET |Proxies to gateway `/health` endpoint

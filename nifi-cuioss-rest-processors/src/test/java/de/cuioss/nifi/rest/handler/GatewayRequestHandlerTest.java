@@ -795,6 +795,7 @@ class GatewayRequestHandlerTest {
             assertEquals("https://example.com/?text=x%0D%0Ay", received.remove().headers().get("Referer"));
             assertEquals("javascript:alert(1)", received.remove().headers().get("Referer"));
             assertEquals("file:///etc/hosts", received.remove().queryParameters().get("text"));
+            assertTrue(received.isEmpty(), "Every rule should have an assertion above");
         }
 
         @Test
