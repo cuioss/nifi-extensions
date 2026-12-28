@@ -21,19 +21,18 @@ import de.cuioss.nifi.jwt.test.TestJwtIssuerConfigService;
 import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
 import de.cuioss.nifi.rest.config.AuthMode;
 import de.cuioss.nifi.rest.config.RouteConfiguration;
+import de.cuioss.nifi.rest.test.LoopbackServer;
+import de.cuioss.nifi.rest.test.TestHttpClient;
 import de.cuioss.sheriff.token.validation.exception.TokenValidationException;
 import de.cuioss.sheriff.token.validation.test.TestTokenHolder;
 import de.cuioss.sheriff.token.validation.test.generator.TestTokenGenerators;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
 import jakarta.json.Json;
 import jakarta.json.JsonObject;
-import org.eclipse.jetty.server.Server;
-import org.eclipse.jetty.server.ServerConnector;
 import org.junit.jupiter.api.*;
 
 import java.io.StringReader;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.ArrayList;
@@ -53,12 +52,11 @@ class ManagementEndpointHandlerTest {
 
     private static final int GLOBAL_MAX_REQUEST_SIZE = 1_048_576;
 
-    private Server server;
-    private HttpClient httpClient;
+    private LoopbackServer server;
+    private TestHttpClient httpClient;
     private GatewayRequestHandler handler;
     private TestJwtIssuerConfigService configService;
     private TestTokenHolder tokenHolder;
-    private int port;
 
     private SecurityEventCounter httpSecurityEvents;
     private GatewaySecurityEvents gatewaySecurityEvents;
@@ -100,31 +98,19 @@ class ManagementEndpointHandlerTest {
                 httpSecurityEvents, gatewaySecurityEvents,
                 ForwardedRequestResolver.secureDefault(), false);
 
-        server = new Server();
-        ServerConnector connector = new ServerConnector(server);
-        connector.setPort(0);
-        server.addConnector(connector);
-        server.setHandler(handler);
-        server.start();
-
-        port = connector.getLocalPort();
-        httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        server = LoopbackServer.start(handler);
+        httpClient = new TestHttpClient();
     }
 
     @AfterEach
     void tearDown() throws Exception {
-        if (server != null && server.isRunning()) {
-            server.stop();
+        if (server != null) {
+            server.close();
         }
     }
 
     private URI uri(String path) {
-        // Use 127.0.0.1 (not "localhost"): the Jetty connector binds 0.0.0.0 (IPv4),
-        // but "localhost" can resolve to ::1 (IPv6) first on some platforms, letting the
-        // client reach a foreign service holding the same ephemeral IPv6 port instead of
-        // Jetty — an intermittent "Invalid status line" flake. Forcing IPv4 also matches
-        // the 127.0.0.1 address the loopback-bypass logic expects.
-        return URI.create("http://127.0.0.1:" + port + path);
+        return server.uri(path);
     }
 
     @Nested
@@ -386,8 +372,7 @@ class ManagementEndpointHandlerTest {
     @DisplayName("LOCAL_ONLY alone (no BEARER)")
     class LocalOnlyAlone {
 
-        private Server localOnlyServer;
-        private int localOnlyPort;
+        private LoopbackServer localOnlyServer;
         private GatewayRequestHandler localOnlyHandler;
 
         @BeforeEach
@@ -400,19 +385,13 @@ class ManagementEndpointHandlerTest {
                     new SecurityEventCounter(), new GatewaySecurityEvents(),
                     ForwardedRequestResolver.secureDefault(), false);
 
-            localOnlyServer = new Server();
-            ServerConnector connector = new ServerConnector(localOnlyServer);
-            connector.setPort(0);
-            localOnlyServer.addConnector(connector);
-            localOnlyServer.setHandler(localOnlyHandler);
-            localOnlyServer.start();
-            localOnlyPort = connector.getLocalPort();
+            localOnlyServer = LoopbackServer.start(localOnlyHandler);
         }
 
         @AfterEach
         void tearDownLocalOnly() throws Exception {
-            if (localOnlyServer != null && localOnlyServer.isRunning()) {
-                localOnlyServer.stop();
+            if (localOnlyServer != null) {
+                localOnlyServer.close();
             }
         }
 
@@ -420,7 +399,7 @@ class ManagementEndpointHandlerTest {
         @DisplayName("Should allow loopback access without auth")
         void shouldAllowLoopbackWithoutAuth() throws Exception {
             var response = httpClient.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + localOnlyPort + "/health"))
+                    HttpRequest.newBuilder(localOnlyServer.uri("/health"))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
@@ -433,7 +412,7 @@ class ManagementEndpointHandlerTest {
             localOnlyHandler.loopbackBypassEnabled = false;
 
             var response = httpClient.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + localOnlyPort + "/health"))
+                    HttpRequest.newBuilder(localOnlyServer.uri("/health"))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 

@@ -17,13 +17,15 @@
 package de.cuioss.nifi.rest.handler;
 
 import de.cuioss.http.forwarded.ResolvedForwarding;
+import de.cuioss.nifi.rest.test.LoopbackServer;
+import de.cuioss.nifi.rest.test.TestHttpClient;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
-import org.eclipse.jetty.server.*;
+import org.eclipse.jetty.server.Handler;
+import org.eclipse.jetty.server.Request;
+import org.eclipse.jetty.server.Response;
 import org.eclipse.jetty.util.Callback;
 import org.junit.jupiter.api.*;
 
-import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.Map;
@@ -60,17 +62,12 @@ class RequestUtilsTest {
 
     // One shared server for the whole class: the handler is stateless (every scenario is
     // driven by per-request headers), so restarting Jetty per test only costs runtime.
-    private static Server server;
-    private static HttpClient httpClient;
-    private static int port;
+    private static LoopbackServer server;
+    private static TestHttpClient httpClient;
 
     @BeforeAll
     static void setUp() throws Exception {
-        server = new Server();
-        ServerConnector connector = new ServerConnector(server);
-        connector.setPort(0);
-        server.addConnector(connector);
-        server.setHandler(new Handler.Abstract() {
+        server = LoopbackServer.start(new Handler.Abstract() {
             @Override
             public boolean handle(Request request, Response response, Callback callback) {
                 boolean includeAttachments = ATTACHMENTS_PATH.equals(request.getHttpURI().getPath());
@@ -88,15 +85,13 @@ class RequestUtilsTest {
                 return true;
             }
         });
-        server.start();
-        port = connector.getLocalPort();
-        httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        httpClient = new TestHttpClient();
     }
 
     @AfterAll
     static void tearDown() throws Exception {
-        if (server != null && server.isRunning()) {
-            server.stop();
+        if (server != null) {
+            server.close();
         }
     }
 
@@ -113,7 +108,7 @@ class RequestUtilsTest {
     }
 
     private HttpResponse<String> send(String path, String prefixValue) throws Exception {
-        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path));
+        var builder = HttpRequest.newBuilder(server.uri(path));
         if (prefixValue != null) {
             builder.header(TEST_PREFIX_HEADER, prefixValue);
         }
@@ -122,7 +117,7 @@ class RequestUtilsTest {
 
     private HttpResponse<String> sendForwarded(String path, String scheme, String host, String forwardedPort)
             throws Exception {
-        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+        var builder = HttpRequest.newBuilder(server.uri(path))
                 .header(TEST_SCHEME_HEADER, scheme)
                 .header(TEST_HOST_HEADER, host)
                 .header(TEST_PORT_HEADER, forwardedPort);
@@ -235,7 +230,7 @@ class RequestUtilsTest {
 
             assertEquals(202, response.statusCode());
             String location = response.headers().firstValue("Location").orElse("");
-            assertTrue(location.startsWith("http://127.0.0.1:" + port + "/status/"),
+            assertTrue(location.startsWith(server.uri("/status/").toString()),
                     "Location must fall back to the raw Jetty scheme/host/port when nothing is honored");
             assertFalse(location.contains("proxy.example.com"),
                     "no forwarded host must appear when nothing is honored");

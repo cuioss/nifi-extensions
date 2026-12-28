@@ -91,15 +91,19 @@ For the servlets it describes older requests and answers (xref:documentation-rev
 [[_done]]
 === Done since the review
 
-State of 27 December 2026, commit `22ccc57`.
+State of 28 December 2026.
 Each finding named here has a note *Since the review*.
 What stands before this note still describes commit `35bcb05`.
 
-Seven findings are partly fixed:
+One finding is fixed, and eight are partly fixed:
 
 [cols="2,4,4"]
 |===
 | Finding | What is different now | What is still open
+
+| xref:test-quality-java.adoc#_tqj_115[TQJ-115], MINOR, fixed
+| No other program can answer in place of a test server any more, because the servers listen on `127.0.0.1`. The retry is gone, and a test ends if no answer comes.
+| Nothing.
 
 | xref:security-review.adoc#_sec_116[SEC-116], MAJOR
 | The job that runs Maven and npm has no key for publishing any more, and the job that has the keys starts neither.
@@ -128,6 +132,10 @@ Seven findings are partly fixed:
 | xref:code-review-rest-gateway.adoc#_gw_133[GW-133], MINOR
 | A path with `;` is refused.
 | Upper case or a space at the end still lead to the anonymous route.
+
+| xref:test-quality-java.adoc#_tqj_108[TQJ-108], MINOR
+| A gateway that ignores its listening host makes a test fail.
+| TLS, the settings of the key download and the shutdown of the service can still be ignored without a red test.
 |===
 
 These findings are still open, but something around them has changed:
@@ -198,7 +206,7 @@ It puts two deadlines first, then small changes with a large effect.
 |===
 
 The numbers are those of the review.
-Two MAJOR and five MINOR findings are partly fixed by now, see <<_done,Done since the review>>.
+One MINOR finding is fixed by now, and two MAJOR and six MINOR findings are partly fixed, see <<_done,Done since the review>>.
 
 xref:follow-up-august-2026.adoc[What became of the August findings] shows the state of all 119 findings of the review of 15 August 2026.
 
@@ -259,6 +267,7 @@ The requests of the findings on query values and paths were sent to the gateway 
 One more reviewer tried to disprove the new texts, in two rounds: first 54 of 70 statements held, then 137 of 142.
 The others were checked at the source and corrected, and four missing notes were added.
 The part of xref:code-review-rest-gateway.adoc#_gw_131[GW-131] about the settings of cui-http came later. Each setting was tried at the gateway, but no second reviewer has checked this part.
+The notes on xref:test-quality-java.adoc#_tqj_108[TQJ-108] and xref:test-quality-java.adoc#_tqj_115[TQJ-115] came on 28 December, together with the repair. Three mistakes were built into the code to see whether the new tests notice them, and they noticed all three.
 
 === Limits
 

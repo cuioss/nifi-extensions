@@ -49,30 +49,6 @@ public class JettyServerManager {
     private volatile Server server;
 
     /**
-     * Starts the Jetty server on the given port with plain HTTP, binding to all interfaces.
-     *
-     * @param port    the port to listen on (0 for OS-assigned)
-     * @param handler the request handler
-     * @throws IllegalStateException if the server is already running
-     */
-    public void start(int port, Handler handler) {
-        start(port, null, handler, null);
-    }
-
-    /**
-     * Starts the Jetty server on the given port with the specified handler, binding to all interfaces.
-     * Uses HTTPS when an {@link SSLContext} is provided, plain HTTP otherwise.
-     *
-     * @param port       the port to listen on (0 for OS-assigned)
-     * @param handler    the request handler
-     * @param sslContext the SSL context for HTTPS, or {@code null} for HTTP
-     * @throws IllegalStateException if the server is already running
-     */
-    public void start(int port, Handler handler, @Nullable SSLContext sslContext) {
-        start(port, null, handler, sslContext);
-    }
-
-    /**
      * Starts the Jetty server on the given port and host with the specified handler.
      * Uses HTTPS when an {@link SSLContext} is provided, plain HTTP otherwise.
      *

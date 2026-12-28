@@ -22,6 +22,8 @@ import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
 import de.cuioss.nifi.rest.config.AuthMode;
 import de.cuioss.nifi.rest.config.RouteConfiguration;
 import de.cuioss.nifi.rest.config.TrackingMode;
+import de.cuioss.nifi.rest.test.LoopbackServer;
+import de.cuioss.nifi.rest.test.TestHttpClient;
 import de.cuioss.sheriff.token.validation.test.TestTokenHolder;
 import de.cuioss.sheriff.token.validation.test.generator.TestTokenGenerators;
 import de.cuioss.test.juli.LogAsserts;
@@ -31,8 +33,6 @@ import jakarta.json.Json;
 import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
 import jakarta.json.JsonValue;
-import org.eclipse.jetty.server.Server;
-import org.eclipse.jetty.server.ServerConnector;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -40,7 +40,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.StringReader;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Instant;
@@ -60,12 +59,11 @@ class StatusEndpointHandlerTest {
 
     private static final int GLOBAL_MAX_REQUEST_SIZE = 1_048_576;
 
-    private Server server;
-    private HttpClient httpClient;
+    private LoopbackServer server;
+    private TestHttpClient httpClient;
     private TestJwtIssuerConfigService configService;
     private TestTokenHolder tokenHolder;
     private RequestStatusStore statusStore;
-    private int port;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -109,26 +107,19 @@ class StatusEndpointHandlerTest {
                 httpSecurityEvents, gatewaySecurityEvents,
                 ForwardedRequestResolver.secureDefault(), false);
 
-        server = new Server();
-        ServerConnector connector = new ServerConnector(server);
-        connector.setPort(0);
-        server.addConnector(connector);
-        server.setHandler(handler);
-        server.start();
-
-        port = connector.getLocalPort();
-        httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        server = LoopbackServer.start(handler);
+        httpClient = new TestHttpClient();
     }
 
     @AfterEach
     void tearDown() throws Exception {
-        if (server != null && server.isRunning()) {
-            server.stop();
+        if (server != null) {
+            server.close();
         }
     }
 
     private URI uri(String path) {
-        return URI.create("http://127.0.0.1:" + port + path);
+        return server.uri(path);
     }
 
     @Nested
@@ -348,7 +339,7 @@ class StatusEndpointHandlerTest {
          * the given entry, using the supplied additional-fields bound. Returns the started server; the
          * caller is responsible for stopping it.
          */
-        private Server startStatusServer(RequestStatusStore store, int maxAdditionalFields) throws Exception {
+        private LoopbackServer startStatusServer(RequestStatusStore store, int maxAdditionalFields) throws Exception {
             var httpSecurityEvents = new SecurityEventCounter();
             var gatewaySecurityEvents = new GatewaySecurityEvents();
             List<EndpointHandler> handlers = new ArrayList<>(List.of(
@@ -357,13 +348,7 @@ class StatusEndpointHandlerTest {
             var handler = new GatewayRequestHandler(handlers, configService, GLOBAL_MAX_REQUEST_SIZE,
                     httpSecurityEvents, gatewaySecurityEvents,
                     ForwardedRequestResolver.secureDefault(), false);
-            var srv = new Server();
-            ServerConnector connector = new ServerConnector(srv);
-            connector.setPort(0);
-            srv.addConnector(connector);
-            srv.setHandler(handler);
-            srv.start();
-            return srv;
+            return LoopbackServer.start(handler);
         }
 
         private RequestStatusStore storeWith(String traceId, Map<String, String> additionalFields) throws Exception {
@@ -376,10 +361,9 @@ class StatusEndpointHandlerTest {
             return new RequestStatusStore(cache);
         }
 
-        private JsonObject query(Server srv, String traceId) throws Exception {
-            int localPort = ((ServerConnector) srv.getConnectors()[0]).getLocalPort();
+        private JsonObject query(LoopbackServer srv, String traceId) throws Exception {
             var response = httpClient.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + localPort + "/status/" + traceId))
+                    HttpRequest.newBuilder(srv.uri("/status/" + traceId))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, response.statusCode());
@@ -395,8 +379,7 @@ class StatusEndpointHandlerTest {
             extras.put("channel", "web");
             extras.put("priority", "5");
             var store = storeWith(traceId, extras);
-            Server srv = startStatusServer(store, 20);
-            try {
+            try (var srv = startStatusServer(store, 20)) {
                 JsonObject json = query(srv, traceId);
 
                 assertEquals("acme", json.getString("tenant"));
@@ -405,8 +388,6 @@ class StatusEndpointHandlerTest {
                 List<String> additionalOrder = json.keySet().stream()
                         .filter(extras::containsKey).toList();
                 assertEquals(List.of("tenant", "channel", "priority"), additionalOrder);
-            } finally {
-                srv.stop();
             }
         }
 
@@ -419,15 +400,12 @@ class StatusEndpointHandlerTest {
             extras.put("b", "2");
             extras.put("c", "3");
             var store = storeWith(traceId, extras);
-            Server srv = startStatusServer(store, 2);
-            try {
+            try (var srv = startStatusServer(store, 2)) {
                 JsonObject json = query(srv, traceId);
 
                 assertEquals("1", json.getString("a"));
                 assertEquals("2", json.getString("b"));
                 assertFalse(json.containsKey("c"), "third field must be truncated when max is 2");
-            } finally {
-                srv.stop();
             }
         }
 
@@ -440,15 +418,12 @@ class StatusEndpointHandlerTest {
                 extras.put("f" + i, String.valueOf(i));
             }
             var store = storeWith(traceId, extras);
-            Server srv = startStatusServer(store, 20);
-            try {
+            try (var srv = startStatusServer(store, 20)) {
                 JsonObject json = query(srv, traceId);
 
                 for (int i = 0; i < 20; i++) {
                     assertEquals(String.valueOf(i), json.getString("f" + i));
                 }
-            } finally {
-                srv.stop();
             }
         }
 
@@ -460,15 +435,12 @@ class StatusEndpointHandlerTest {
             extras.put("status", "SPOOFED");
             extras.put("ok", "yes");
             var store = storeWith(traceId, extras);
-            Server srv = startStatusServer(store, 20);
-            try {
+            try (var srv = startStatusServer(store, 20)) {
                 JsonObject json = query(srv, traceId);
 
                 // The reserved typed status wins; the shadow additional-field value is never emitted.
                 assertEquals("ACCEPTED", json.getString("status"));
                 assertEquals("yes", json.getString("ok"));
-            } finally {
-                srv.stop();
             }
         }
     }
@@ -485,7 +457,6 @@ class StatusEndpointHandlerTest {
          * Seeds a dedicated cache + server with the given entry, queries {@code /status/{traceId}} and
          * returns the parsed response body. The per-test server is stopped before returning.
          */
-        @SuppressWarnings("java:S2093") // Server is not AutoCloseable, so try-with-resources does not compile
         private JsonObject responseFor(RequestStatusEntry entry) throws Exception {
             var cache = new RequestStatusStoreTest.InMemoryMapCacheClient();
             cache.put(entry.traceId(), entry,
@@ -500,23 +471,13 @@ class StatusEndpointHandlerTest {
             var handler = new GatewayRequestHandler(handlers, configService, GLOBAL_MAX_REQUEST_SIZE,
                     httpSecurityEvents, gatewaySecurityEvents,
                     ForwardedRequestResolver.secureDefault(), false);
-            var srv = new Server();
-            ServerConnector connector = new ServerConnector(srv);
-            connector.setPort(0);
-            srv.addConnector(connector);
-            srv.setHandler(handler);
-            srv.start();
-            try {
-                int localPort = connector.getLocalPort();
+            try (var srv = LoopbackServer.start(handler)) {
                 var response = httpClient.send(
-                        HttpRequest.newBuilder(
-                                URI.create("http://127.0.0.1:" + localPort + "/status/" + entry.traceId()))
+                        HttpRequest.newBuilder(srv.uri("/status/" + entry.traceId()))
                                 .GET().build(),
                         HttpResponse.BodyHandlers.ofString());
                 assertEquals(200, response.statusCode());
                 return Json.createReader(new StringReader(response.body())).readObject();
-            } finally {
-                srv.stop();
             }
         }
 
