@@ -378,10 +378,9 @@ public final class RestApiGatewayConstants {
                 .name(RequestSecurityConfig.ALLOW_LINE_BREAKS_IN_PARAMETER_VALUES)
                 .displayName("Allow Line Breaks in Parameter Values")
                 .description("Whether a query value may contain a line break. When false, the gateway answers such "
-                        + "a request with 400. The gateway decodes query values twice, so even with true a line "
-                        + "break only passes if the client encodes it twice ('%250D%250A' instead of '%0D%0A'). "
-                        + "Risk of true: the FlowFile attribute contains a real line break. Whatever writes it into "
-                        + "a log, a response header or a script has to escape it. Secure default: false.")
+                        + "a request with 400. Risk of true: the FlowFile attribute contains a real line break. "
+                        + "Whatever writes it into a log, a response header or a script has to escape it. "
+                        + "Secure default: false.")
                 .required(false)
                 .allowableValues("true", FALSE_VALUE)
                 .defaultValue(FALSE_VALUE)

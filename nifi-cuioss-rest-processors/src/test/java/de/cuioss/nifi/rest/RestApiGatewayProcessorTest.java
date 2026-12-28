@@ -442,7 +442,7 @@ class RestApiGatewayProcessorTest {
             int port = getServerPort();
 
             httpClient.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/health?page=1&limit=10"))
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/health?page=1&limit=10&city=K%C3%B6ln+am+Rhein"))
                             .header("Authorization", "Bearer " + tokenHolder.getRawToken())
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -452,6 +452,7 @@ class RestApiGatewayProcessorTest {
             MockFlowFile flowFile = testRunner.getFlowFilesForRelationship("health").getFirst();
             flowFile.assertAttributeEquals("http.query.page", "1");
             flowFile.assertAttributeEquals("http.query.limit", "10");
+            flowFile.assertAttributeEquals("http.query.city", "Köln am Rhein");
         }
 
         @Test
@@ -636,7 +637,7 @@ class RestApiGatewayProcessorTest {
         @ParameterizedTest
         @CsvSource({
                 "rest.gateway.security-config.allow-path-parameters, true, /api/users/1;v=2/orders/3, -",
-                "rest.gateway.security-config.allow-line-breaks-in-parameter-values, true, /api/health?text=x%250D%250Ay, -",
+                "rest.gateway.security-config.allow-line-breaks-in-parameter-values, true, /api/health?text=x%0D%0Ay, -",
                 "rest.gateway.security-config.allow-encoded-line-breaks-in-headers, true, /api/health, https://example.com/?text=x%0D%0Ay",
                 "rest.gateway.security-config.fail-on-suspicious-patterns, false, /api/health, javascript:alert(1)"
         })

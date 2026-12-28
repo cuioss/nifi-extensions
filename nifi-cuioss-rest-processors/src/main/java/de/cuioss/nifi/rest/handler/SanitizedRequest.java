@@ -43,7 +43,7 @@ import java.util.Map;
  * URL, and the honored client IP for audit / rate-limit logging.
  *
  * @param path            the normalized URL path
- * @param queryParameters the normalized query parameter values (keys preserved, values sanitized)
+ * @param queryParameters the checked and decoded query parameters; for a repeated one, its first value
  * @param headers         the normalized header values (Authorization excluded, values sanitized)
  * @param forwarding      the honored reverse-proxy / forwarded view (never {@code null};
  *                        {@link ResolvedForwarding#empty()} when nothing is honored)

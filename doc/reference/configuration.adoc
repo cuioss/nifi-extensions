@@ -332,11 +332,11 @@ schemas, and the recommended external-monitoring surface.
 [#request-checks]
 === Checks of Incoming Requests
 
-Before the gateway looks for a route, it checks the path, the query values and the header
-values of a request with the strict preset of
+Before the gateway looks for a route, it checks the path, the query and the header values of
+a request with the strict preset of
 https://github.com/cuioss/cui-http[cui-http]. It does not check:
 
-* the names of query parameters and headers
+* the names of headers
 * the values of eight headers for credentials, because these headers never reach the flow: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `API-Key`, `X-API-Token` and `X-Auth-Token`
 * further values of a repeated query parameter, because only the first one reaches the flow
 
@@ -383,17 +383,23 @@ them has a property, and the default is the strict value:
 A rule without a property can have the same reason: an umlaut in a header value also leads to
 `Invalid character detected`. So look at `REST-109` before you relax a rule.
 
-NOTE: The gateway decodes query values twice. So a space, an umlaut, `%` or `<` in a query
-value only passes if the client encodes it twice, for example `%2520` instead of `%20` for a
-space. A plus sign passes as `%2B`, but the flow gets a space; it needs `%252B`. For a line
-break, `allow-line-breaks-in-parameter-values` has to be `true` as well. The usual form
-`%0D%0A` is refused in any case.
+The client encodes the query once, as browsers and HTTP libraries do, and the flow gets the
+names and values decoded: `K%C3%B6ln` becomes `Köln`, `%2B` becomes `{plus}`, and both `%20` and
+`{plus}` become a space.
+
+IMPORTANT: An accepted value is not safe for every use. For example, a query value can contain
+`'`, `"`, `<`, `;` or `+$(...)+`. Whatever builds a SQL statement, a command, a web page or a log
+entry from it has to escape it.
 
 All other rules are fixed. The most important ones:
 
 * The path must not contain a `..` segment. A query value must not contain one that belongs to a path, such as `../` or `/..`.
-* The path, each query value and each header value may have at most 1,024 characters. For the path, the encoded form counts.
+* The path, each query value and each header value may have at most 1,024 characters. For the path and the query values, the encoded form counts.
 * A header value may only contain ASCII characters.
+* In a query value, every character that a URL must not contain has to be encoded, for example an umlaut, `"`, `<` or `[`.
+* The query has to be encoded in UTF-8, and only once. A name or value is refused if the decoded text still contains a `%` followed by two hexadecimal digits, also if the client means exactly that. An example is a link that itself contains encoded characters: `next=https%3A%2F%2Fexample.com%2F%3Fq%3Da%2520b`.
+* The query must not contain control characters. In a value, a tab is allowed, and a line break if the property above allows it. Invisible characters such as a non-breaking space are refused as well, and so are combining characters. This affects text in languages such as Hindi and Thai, some emojis, and umlauts that a client writes as two characters.
+* The name of a query parameter must not be empty. It must not contain a space, `=`, `&`, `;` or `#`, not even in encoded form.
 
 The embedded server refuses some requests before these checks. The answer is an HTML page
 then, and there is neither a log entry nor a counter. For example:

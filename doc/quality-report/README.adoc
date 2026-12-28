@@ -95,11 +95,19 @@ State of 28 December 2026.
 Each finding named here has a note *Since the review*.
 What stands before this note still describes commit `35bcb05`.
 
-One finding is fixed, and fourteen are partly fixed:
+Three findings are fixed, and fourteen are partly fixed:
 
 [cols="2,4,4"]
 |===
 | Finding | What is different now | What is still open
+
+| xref:code-review-rest-gateway.adoc#_gw_129[GW-129], MAJOR, fixed
+| The gateway decodes the query once. Ordinary values reach the flow as the client meant them, and what is encoded twice is refused.
+| Nothing.
+
+| xref:code-review-rest-gateway.adoc#_gw_116[GW-116], MINOR, fixed
+| A broken encoding leads to 400 instead of an error 500, and the names of query parameters are checked.
+| Nothing.
 
 | xref:test-quality-java.adoc#_tqj_115[TQJ-115], MINOR, fixed
 | No other program can answer in place of a test server any more, because the servers listen on `127.0.0.1`. The retry is gone, and a test ends if no answer comes.
@@ -108,10 +116,6 @@ One finding is fixed, and fourteen are partly fixed:
 | xref:security-review.adoc#_sec_116[SEC-116], MAJOR
 | The job that runs Maven and npm has no key for publishing any more, and the job that has the keys starts neither.
 | npm packages can still change the files that are published.
-
-| xref:code-review-rest-gateway.adoc#_gw_129[GW-129], MAJOR
-| By default, a line break in a query value no longer gets through by being encoded twice.
-| Ordinary values are still refused or changed.
 
 | xref:test-quality-java.adoc#_tqj_101[TQJ-101], MAJOR
 | New tests fail if the gateway stops checking the path, the query values or the header values, or if it uses a weaker preset.
@@ -124,6 +128,10 @@ One finding is fixed, and fourteen are partly fixed:
 | xref:build-ci-container-review.adoc#_bld_115[BLD-115], MINOR
 | A release waits until Maven Central has accepted the files. The tag and the GitHub release come only after that.
 | The runbook does not check that both NAR files can be downloaded.
+
+| xref:security-review.adoc#_sec_109[SEC-109], MINOR
+| The documentation warns that values from outside are not safe for SQL, commands or web pages.
+| The examples for path parameters still accept any text.
 
 | xref:security-review.adoc#_sec_125[SEC-125], MINOR
 | From the next release on, the tag with the version number shows the source that was built.
@@ -143,7 +151,7 @@ One finding is fixed, and fourteen are partly fixed:
 
 | xref:code-review-rest-gateway.adoc#_gw_131[GW-131], MINOR
 | The reference describes the rules and the limits. Four of the rules have a property that relaxes them.
-| Since the update of cui-http, the gateway refuses more requests than before. Long tokens and long headers are still refused, and no property raises these limits.
+| The gateway refuses more requests than release 0.8.1. Long tokens and long headers are still refused, and no property raises these limits.
 
 | xref:test-quality-java.adoc#_tqj_108[TQJ-108], MINOR
 | A gateway that ignores its listening host makes a test fail.
@@ -166,7 +174,9 @@ These findings are still open, but something around them has changed:
 
 * xref:security-review.adoc#_sec_114[SEC-114]: cui-http can now limit the time for the complete answer. But token-sheriff, which downloads the keys, does not use this yet.
 * xref:build-ci-container-review.adoc#_bld_130[BLD-130]: logs and reports are still public. But if publishing them fails, this step can now be repeated without running the tests again.
-* xref:security-review.adoc#_sec_109[SEC-109], xref:code-review-rest-gateway.adoc#_gw_116[GW-116], xref:code-review-ui.adoc#_ui_121[UI-121] and xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102]: single statements no longer fit, because cui-http 3.4 refuses more.
+* xref:test-quality-java.adoc#_tqj_113[TQJ-113]: query values are now tested with generated text, path and claim values are not.
+* xref:security-review.adoc#_sec_113[SEC-113]: a wrongly encoded query no longer leads to an error 500.
+* xref:code-review-ui.adoc#_ui_121[UI-121] and xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102]: single statements no longer fit, because cui-http 3.4 refuses more.
 
 Most of this comes from two updates: the shared workflows of the organization in version v0.54.1 (#757), and cui-http 3.4 (#759).
 GitHub knows the version of cui-http since `pom.xml` names it (#752).
@@ -209,7 +219,7 @@ It puts two deadlines first, then small changes with a large effect.
 . *For users*
 * Correct the quick start (xref:documentation-review.adoc#_doc_101[DOC-101]), and the place where the page of the JWT processor saves issuers (xref:code-review-ui.adoc#_ui_101[UI-101]).
 * Say in the documentation that an update replaces both NAR files, the packages that NiFi loads. Otherwise the old token library stays in use (xref:build-ci-container-review.adoc#_bld_106[BLD-106]).
-* Name the requests that the gateway refuses since the update of cui-http in the notes of the next release, together with the four properties that can allow some of them, because that release brings the stricter checks to all users (xref:code-review-rest-gateway.adoc#_gw_131[GW-131]).
+* In the notes of the next release, name the requests that the gateway now refuses, and the four properties that can allow some of them. That release brings the stricter checks to all users. Clients that encode query values twice have to stop doing so (xref:code-review-rest-gateway.adoc#_gw_131[GW-131]).
 
 == Reports
 
@@ -229,7 +239,7 @@ It puts two deadlines first, then small changes with a large effect.
 |===
 
 The numbers are those of the review.
-One MINOR finding is fixed by now, and four MAJOR, nine MINOR and one INFO finding are partly fixed, see <<_done,Done since the review>>.
+One MAJOR and two MINOR findings are fixed by now, and three MAJOR, ten MINOR and one INFO finding are partly fixed, see <<_done,Done since the review>>.
 
 xref:follow-up-august-2026.adoc[What became of the August findings] shows the state of all 119 findings of the review of 15 August 2026.
 
@@ -291,6 +301,8 @@ One more reviewer tried to disprove the new texts, in two rounds: first 54 of 70
 The others were checked at the source and corrected, and four missing notes were added.
 The part of xref:code-review-rest-gateway.adoc#_gw_131[GW-131] about the settings of cui-http came later, and the properties for them on 28 December. Each of them was tried at the gateway, and a second reviewer checked the code, the tests and the texts.
 The notes on xref:test-quality-java.adoc#_tqj_108[TQJ-108] and xref:test-quality-java.adoc#_tqj_115[TQJ-115] came on 28 December, together with the repair. Three mistakes were built into the code to see whether the new tests notice them, and they noticed all three.
+For the repair of xref:code-review-rest-gateway.adoc#_gw_129[GW-129] and xref:code-review-rest-gateway.adoc#_gw_116[GW-116] on the same day, the requests of both findings were sent to the gateway again.
+The tests noticed all 16 mistakes that were built in.
 
 === Limits
 

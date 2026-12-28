@@ -960,6 +960,30 @@ class RestApiGatewayIT {
         }
 
         @Test
+        @DisplayName("accepts a query value with a space and an umlaut")
+        void shouldAcceptEncodedQueryValue() {
+            given().spec(authSpec)
+                    .queryParam("city", "Köln am Rhein")
+                    .when()
+                    .get("/api/data")
+                    .then()
+                    .statusCode(200);
+        }
+
+        @Test
+        @DisplayName("refuses a query value that is not encoded in UTF-8")
+        void shouldRefuseBrokenEncodingInQuery() {
+            given().spec(authSpec)
+                    .urlEncodingEnabled(false)
+                    .when()
+                    .get("/api/data?city=K%F6ln")
+                    .then()
+                    .statusCode(400)
+                    .contentType("application/problem+json")
+                    .body("detail", containsString("Invalid URL encoding"));
+        }
+
+        @Test
         @DisplayName("refuses a path parameter by default")
         void shouldRefusePathParameter() {
             given().spec(authSpec)

@@ -1018,10 +1018,11 @@ NiFi then requires a client certificate (`EventCacheServer.java:97`).
 Mention that the port must not be reachable from outside.
 
 [[_sec_109]]
-=== SEC-109 — Values called "sanitized" can still contain SQL, shell commands and HTML
+=== SEC-109 — Values called "sanitized" can still contain SQL, shell commands and HTML (partly fixed)
 
 * Severity: MINOR | Category: injection, misleading documentation | Evidence: executed
 * Location: `doc/architecture/gateway.adoc:13`, `:279-286`; GRH `:512-562`
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 The first step of the gateway is called "Input Sanitization"; for forwarded headers the document also speaks of "injection guards".
 It protects the HTTP layer against path traversal and, with the exceptions in xref:code-review-rest-gateway.adoc#_gw_116[GW-116] and xref:code-review-rest-gateway.adoc#_gw_129[GW-129], against line breaks and null bytes.
@@ -1050,10 +1051,15 @@ The problem is that the attribute table of the same document has no warning, and
 Show the safe way, for example parameters in `PutSQL`.
 Use `{name:regex}` in the examples for path parameters; it becomes reliable once xref:code-review-rest-gateway.adoc#_gw_114[GW-114] and <<_sec_130,SEC-130>> are repaired.
 
-*Since the review:* with cui-http 3.4 (#759), a path with `;` is refused by default, so no semicolon reaches a path parameter (executed).
-If the property `rest.gateway.security-config.allow-path-parameters` is `true`, it does (executed).
-The property and the reference say so.
-The other characters still get through, and a header still accepts all of them (executed).
+*Since the review:* the attribute table now has the warning, with the safe way for `PutSQL`, and the reference warns about query values as well (#765).
+Still open: the examples for path parameters accept any text, and the first step of the gateway is still called "Input Sanitization".
+
+The table above has changed in two points (executed):
+
+* With cui-http 3.4 (#759), a path with `;` is refused by default, so no semicolon reaches a path parameter.
+If the property `rest.gateway.security-config.allow-path-parameters` is `true`, it does, and the property and the reference say so.
+* A query value can now contain all these characters if they are encoded once.
+A value that is encoded twice is refused (xref:code-review-rest-gateway.adoc#_gw_129[GW-129]).
 
 [[_sec_110]]
 === SEC-110 — The schema check does not notice duplicate names, misspelled rules, unreadable patterns and a wrong encoding
@@ -1398,6 +1404,8 @@ It is preselected, because it is the first entry in the list.
 * A token in the query (`access_token`) is not used for the login, which is right, but it is stored as an attribute.
 * The two filters of the UI run before NiFi's login, because NiFi adds its own filter last (NiFi 2.13.0, `JettyServer.java:1043-1052`). Somebody without a login who leaves out the header with the component ID, or sends a malformed one, gets 400 instead of 401 and can write WARN entries into the log without a limit. The values are cleaned.
 * If the log level of the token library is set to DEBUG, it writes all claims of every token into the log, among them names and email addresses, but never the token itself.
+
+*Since the review:* a wrongly encoded query is now answered with 400, and it no longer raises the counter for faults of the server (#765, executed).
 
 [[_sec_133]]
 === SEC-133 — Security fixes are announced only as lines in the release notes
