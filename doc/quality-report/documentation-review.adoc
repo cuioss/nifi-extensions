@@ -363,10 +363,11 @@ There is one queue for all routes, and nothing counts requests per client.
 If a limit is wanted, one queue per route would help most; see xref:code-review-rest-gateway.adoc#_gw_134[GW-134].
 
 [[_doc_115]]
-=== DOC-115 — The error reference differs from the real answers and lacks causes
+=== DOC-115 — The error reference differs from the real answers and lacks causes (partly fixed)
 
 * Severity: MINOR | Category: correctness, completeness, duplication | Evidence: executed (answers), source
 * Location: `error-reference.adoc:9`, `:57`, `:67`, `:109-113`; `gateway.adoc:21`, `:328-344`; `attachments-api.adoc:66-89`; `request-tracking-api.adoc:148`, `:393`; `request-tracking-architecture.adoc:96`
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 [cols="2,3"]
 |===
@@ -386,6 +387,9 @@ The page on attachments lacks 401, 403 and 413.
 `gateway.adoc` contains a second, shorter version of the table with the same gaps.
 
 *Recommendation:* keep only `error-reference.adoc`, take the examples from real answers, and use one name for the text of a violation.
+
+*Since the review:* the first line of the table is done.
+`error-reference.adoc` and `gateway.adoc` say that Jetty refuses some requests itself, and the reference names the most important ones in the section "Checks of Incoming Requests".
 
 [[_doc_116]]
 === DOC-116 — Error codes and log messages are not documented, and several log texts mislead
@@ -874,9 +878,10 @@ The list of endpoints does not mention that
 Such notes belong into the release notes; if they stay, they need the version.
 
 [[_doc_140]]
-=== DOC-140 — Smaller points
+=== DOC-140 — Smaller points (partly fixed)
 
 * Severity: INFO | Category: clarity | Evidence: source
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 * A maximum of 0 attachments means "use the hard limit" in a route and "accepts none" in a stored entry.
 `attachments-api.adoc:84`, `:116`, `request-tracking-architecture.adoc:98-100` and `error-reference.adoc:61` do not set the two apart.
@@ -894,6 +899,9 @@ The documents list the endpoint without saying so.
 * `attachments-api.adoc:8` refers to a specification that an outside reader cannot open.
 * `configuration.adoc:586` lists five of the six settings of the service.
 * No document describes the limits of 1,024 characters per header value and of about 8 KB for all headers; see xref:code-review-rest-gateway.adoc#_gw_131[GW-131].
+
+*Since the review:* the last point is done.
+The reference describes both limits in the section "Checks of Incoming Requests".
 
 == Documents that other findings touch
 

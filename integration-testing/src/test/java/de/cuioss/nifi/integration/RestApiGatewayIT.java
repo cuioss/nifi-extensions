@@ -938,6 +938,54 @@ class RestApiGatewayIT {
         }
     }
 
+    // ── Checks of incoming requests ─────────────────────────────────────────
+
+    @Nested
+    @DisplayName("Request Checks")
+    class RequestCheckTests {
+
+        // The IT flow sets allow-encoded-line-breaks-in-headers to true and leaves the other three
+        // request checks at their strict default — see flow.json.gz. What each setting does is
+        // unit-tested in GatewayRequestHandlerTest.
+
+        @Test
+        @DisplayName("accepts an encoded line break in a header, because the flow allows it")
+        void shouldAcceptEncodedLineBreakInHeader() {
+            given().spec(authSpec)
+                    .header("Referer", "https://example.com/?text=x%0D%0Ay")
+                    .when()
+                    .get("/api/data")
+                    .then()
+                    .statusCode(200);
+        }
+
+        @Test
+        @DisplayName("refuses a path parameter by default")
+        void shouldRefusePathParameter() {
+            given().spec(authSpec)
+                    .urlEncodingEnabled(false)
+                    .when()
+                    .get("/api/items/a;color=red")
+                    .then()
+                    .statusCode(400)
+                    .contentType("application/problem+json")
+                    .body("detail", containsString("Matrix parameter"));
+        }
+
+        @Test
+        @DisplayName("refuses a header that starts with a script scheme by default")
+        void shouldRefuseScriptSchemeInHeader() {
+            given().spec(authSpec)
+                    .header("Referer", "javascript:alert(1)")
+                    .when()
+                    .get("/api/data")
+                    .then()
+                    .statusCode(400)
+                    .contentType("application/problem+json")
+                    .body("detail", containsString("Suspicious pattern"));
+        }
+    }
+
     // ── Forwarded Header Resolution (full adoption) ─────────────────────────
 
     @Nested

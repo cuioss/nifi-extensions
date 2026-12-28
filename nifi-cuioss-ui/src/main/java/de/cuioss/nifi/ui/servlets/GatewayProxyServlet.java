@@ -22,6 +22,7 @@ import de.cuioss.http.security.exceptions.UrlSecurityException;
 import de.cuioss.http.security.monitoring.SecurityEventCounter;
 import de.cuioss.http.security.pipeline.PipelineFactory;
 import de.cuioss.nifi.jwt.config.ConfigurationManager;
+import de.cuioss.nifi.jwt.util.RequestSecurityConfig;
 import de.cuioss.nifi.ui.UILogMessages;
 import de.cuioss.nifi.ui.util.ComponentConfigReader;
 import de.cuioss.nifi.ui.util.LogSanitizer;
@@ -69,7 +70,7 @@ import java.util.stream.Collectors;
  * </ul>
  *
  * <p><strong>Security:</strong> Whitelist-based path validation for GET requests.
- * SSRF protection for test requests (only localhost targets allowed).
+ * SSRF protection for test requests (they only go to the gateway of the selected processor).
  *
  * @see <a href="https://github.com/cuioss/nifi-extensions/tree/main/doc/reference/configuration.adoc">Configuration Reference</a>
  */
@@ -143,12 +144,16 @@ public class GatewayProxyServlet extends HttpServlet {
     /** Placeholder for the processor ID in fail-secure error logs when it cannot be resolved. */
     private static final String UNKNOWN = "unknown";
 
-    /** Immutable gateway endpoint: the resolved port and its protocol, from one authorized read. */
-    record GatewayEndpoint(int port, String protocol) {
+    /**
+     * Immutable gateway endpoint: the resolved port, its protocol and the checks that the gateway applies
+     * to requests, from one authorized read.
+     */
+    record GatewayEndpoint(int port, String protocol, RequestSecurityConfig requestChecks) {
     }
 
     /**
-     * cui-http security validators built once with a strict configuration.
+     * cui-http security validator, built once with a strict configuration. It checks everything but the
+     * path of a test request, which follows the rules of the gateway that receives it.
      * This servlet is a validation/proxy boundary, so it follows the
      * {@code JwksValidationServlet} strict/throw baseline (reject-on-violation),
      * not the rest-processors sanitize-and-fall-through shape.
@@ -224,7 +229,7 @@ public class GatewayProxyServlet extends HttpServlet {
                         "Invalid management path");
                 return;
             }
-            if (!validateUrlSecurity(pathInfo, resp)) {
+            if (!validateUrlSecurity(pathInfo, urlPathValidator, resp)) {
                 return;
             }
 
@@ -351,18 +356,21 @@ public class GatewayProxyServlet extends HttpServlet {
                     "Missing 'path' in test request");
             return;
         }
-        if (!validateUrlSecurity(path, resp)) {
-            return;
-        }
 
         GatewayEndpoint endpoint = resolveGatewayEndpoint(processorId, req);
+        // The rules of the gateway, not the strict ones: otherwise a path that it accepts could not be tested.
+        var gatewayPathValidator = PipelineFactory.createUrlPathPipeline(
+                endpoint.requestChecks().toSecurityConfiguration(), new SecurityEventCounter());
+        if (!validateUrlSecurity(path, gatewayPathValidator, resp)) {
+            return;
+        }
         String targetUrl = endpoint.protocol() + "://localhost:" + endpoint.port() + path;
 
         // SSRF protection
-        if (!isLocalhostTarget(URI.create(targetUrl))) {
+        if (!isGatewayTarget(URI.create(targetUrl), endpoint)) {
             LOGGER.warn(UILogMessages.WARN.SSRF_BLOCKED, LogSanitizer.forLog(targetUrl));
             sendErrorResponse(resp, HttpServletResponse.SC_BAD_REQUEST,
-                    "Only localhost targets allowed");
+                    "The path must start with '/'");
             return;
         }
 
@@ -405,7 +413,7 @@ public class GatewayProxyServlet extends HttpServlet {
     // -----------------------------------------------------------------------
 
     /**
-     * Resolves the gateway endpoint (port and protocol) for a processor from a single
+     * Resolves the gateway endpoint (port, protocol and request checks) for a processor from a single
      * component-configuration read. The read is performed on <em>every</em> invocation so the
      * caller's NiFi component permissions are re-checked per request — nothing is cached, because
      * a cache hit would serve one user's resolved endpoint to another user who may hold no
@@ -431,7 +439,7 @@ public class GatewayProxyServlet extends HttpServlet {
         String sslCs = properties.get(SSL_CONTEXT_SERVICE_PROPERTY);
         String protocol = (sslCs != null && !sslCs.isBlank()) ? "https" : "http";
 
-        return new GatewayEndpoint(port, protocol);
+        return new GatewayEndpoint(port, protocol, RequestSecurityConfig.from(properties::get));
     }
 
     /**
@@ -611,7 +619,7 @@ public class GatewayProxyServlet extends HttpServlet {
                         "Missing required fields: tokenEndpointUrl, clientId");
                 return;
             }
-            if (!validateUrlSecurity(tokenEndpointUrl, resp)) {
+            if (!validateUrlSecurity(tokenEndpointUrl, urlPathValidator, resp)) {
                 return;
             }
 
@@ -684,7 +692,7 @@ public class GatewayProxyServlet extends HttpServlet {
                         "Missing required field: issuerUrl");
                 return;
             }
-            if (!validateUrlSecurity(issuerUrl, resp)) {
+            if (!validateUrlSecurity(issuerUrl, urlPathValidator, resp)) {
                 return;
             }
 
@@ -1147,18 +1155,17 @@ public class GatewayProxyServlet extends HttpServlet {
         return array;
     }
 
-    static boolean isLocalhostTarget(URI uri) {
-        String host = uri.getHost();
-        if (host == null) return false;
-        // URI.getHost() returns brackets for IPv6, e.g. "[::1]"
-        String bracketStripped = host.startsWith("[") && host.endsWith("]")
-                ? host.substring(1, host.length() - 1) : host;
-        // Host components are case-insensitive; lowercase before comparing so this guard
-        // agrees with the file's other two host checks (extractHost, isAllowedTokenEndpointHost).
-        String normalizedHost = bracketStripped.toLowerCase(Locale.ROOT);
-        return "localhost".equals(normalizedHost)
-                || "127.0.0.1".equals(normalizedHost)
-                || "::1".equals(normalizedHost);
+    /**
+     * Checks that a test request goes to the gateway of the selected processor. The path is the text of
+     * the user. If it does not start with a slash, it can change the host or the port of the address:
+     * {@code localhost:9443} becomes another target with {@code @other-host/} and with {@code 0/}.
+     *
+     * @param target   the complete address of the test request
+     * @param endpoint the gateway of the selected processor
+     * @return {@code true} if host and port are those of the gateway
+     */
+    private static boolean isGatewayTarget(URI target, GatewayEndpoint endpoint) {
+        return ("localhost:" + endpoint.port()).equals(target.getRawAuthority());
     }
 
     private void writeJsonResponse(HttpServletResponse resp, int status, JsonObject json) {
@@ -1180,13 +1187,15 @@ public class GatewayProxyServlet extends HttpServlet {
      * URL/path security pipeline. On violation, rejects with HTTP 400 and a
      * {@code WARN} log entry, mirroring {@code JwksValidationServlet}.
      *
-     * @param value the URL or path value to validate
-     * @param resp  the response to write a 400 error to on violation
+     * @param value     the URL or path value to validate
+     * @param validator the pipeline to use
+     * @param resp      the response to write a 400 error to on violation
      * @return {@code true} when the value is safe, {@code false} when rejected
      */
-    private boolean validateUrlSecurity(String value, HttpServletResponse resp) {
+    private boolean validateUrlSecurity(String value, HttpSecurityValidator validator,
+            HttpServletResponse resp) {
         try {
-            urlPathValidator.validate(value);
+            validator.validate(value);
             return true;
         } catch (UrlSecurityException e) {
             LOGGER.warn(UILogMessages.WARN.URL_SECURITY_VIOLATION, LogSanitizer.forLog(value), e.getFailureType());

@@ -22,6 +22,7 @@ import de.cuioss.http.security.database.ModSecurityCRSAttackDatabase;
 import de.cuioss.http.security.database.OWASPTop10AttackDatabase;
 import de.cuioss.nifi.ui.util.ComponentConfigReader;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
+import io.restassured.response.ValidatableResponse;
 import jakarta.json.Json;
 import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
@@ -38,7 +39,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.ConnectException;
-import java.net.URI;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -122,6 +122,9 @@ class GatewayProxyServletTest {
      */
     private static final AtomicReference<RuntimeException> configResolveException =
             new AtomicReference<>(null);
+
+    /** Address of the last test request that was sent to the gateway — reset before each test. */
+    private static final AtomicReference<String> sentTestRequest = new AtomicReference<>();
 
     /** Configurable processor properties — reset before each test. */
     private static final AtomicReference<Map<String, String>> processorProperties =
@@ -218,6 +221,7 @@ class GatewayProxyServletTest {
                     if (gatewayFailing.get() || gatewayExecuteFailing.get()) {
                         throw new IOException("Connection refused");
                     }
+                    sentTestRequest.set(url);
                     return new GatewayResponse(200, "{\"result\":\"ok\"}",
                             Map.of("Content-Type", "application/json"));
                 }
@@ -267,6 +271,7 @@ class GatewayProxyServletTest {
         configResolveException.set(null);
         componentConfigReads.set(0);
         denyAuthorizationReadOrdinal.set(0);
+        sentTestRequest.set(null);
         processorProperties.set(createDefaultProperties());
         idpResponseBody.set("{\"access_token\":\"test-token\",\"expires_in\":300}");
         idpResponseStatus.set(200);
@@ -936,70 +941,121 @@ class GatewayProxyServletTest {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // SSRF protection (static method — pure unit tests)
-    // -----------------------------------------------------------------------
-
     @Nested
-    @DisplayName("SSRF protection")
-    class SsrfProtection {
+    @DisplayName("POST /test follows the request checks of the gateway")
+    class PostTestRequestChecks {
 
-        @Test
-        @DisplayName("Should allow localhost")
-        void shouldAllowLocalhost() {
-            assertTrue(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://localhost:9443/config")));
+        private static final String ALLOW_PATH_PARAMETERS = "rest.gateway.security-config.allow-path-parameters";
+
+        private ValidatableResponse sendTestRequest(String path) {
+            return handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("{\"path\":\"%s\",\"method\":\"GET\",\"headers\":{}}".formatted(path))
+                    .when()
+                    .post("/gateway/test")
+                    .then();
         }
 
         @Test
-        @DisplayName("Should allow 127.0.0.1")
-        void shouldAllow127001() {
-            assertTrue(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://127.0.0.1:9443/config")));
+        @DisplayName("Should refuse a path with a path parameter if the gateway refuses it")
+        void shouldRefusePathParameterByDefault() {
+            sendTestRequest("/api/cars;color=red")
+                    .statusCode(400)
+                    .body("error", containsString("Matrix parameter"));
+
+            assertNull(sentTestRequest.get(), "The gateway should not get the request");
         }
 
         @Test
-        @DisplayName("Should allow IPv6 loopback")
-        void shouldAllowIpv6Loopback() {
-            assertTrue(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://[::1]:9443/config")));
+        @DisplayName("Should send a path with a path parameter if the gateway accepts it")
+        void shouldSendPathParameterIfTheGatewayAcceptsIt() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            sendTestRequest("/api/cars;color=red").statusCode(200);
+
+            assertEquals("http://localhost:9443/api/cars;color=red", sentTestRequest.get());
         }
 
         @Test
-        @DisplayName("Should reject external hosts")
-        void shouldRejectExternalHosts() {
-            assertFalse(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://evil.com:9443/config")));
+        @DisplayName("Should stay strict if the property refers to a NiFi parameter")
+        void shouldStayStrictForParameterReference() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "#{allow.path.parameters}");
+
+            sendTestRequest("/api/cars;color=red").statusCode(400);
+
+            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"/api/cars/..;/admin", "/api/../admin", "/api/a%2Fb", "/api/a%0D%0Ab"})
+        @DisplayName("Should refuse other attacks even if the gateway accepts path parameters")
+        void shouldRefuseOtherAttacks(String path) {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            sendTestRequest(path).statusCode(400);
+
+            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "@evil.example/", ";@evil.example/", ";x=1/api/cars",
+                "0/api/cars", "@localhost:8080/api/cars", "@127.0.0.1:8080/api;x=1", "api/cars"})
+        @DisplayName("Should send nothing to another host or port, even if the gateway accepts path parameters")
+        void shouldSendOnlyToTheSelectedGateway(String path) {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            sendTestRequest(path)
+                    .statusCode(400)
+                    .body("error", equalTo("The path must start with '/'"));
+
+            assertNull(sentTestRequest.get(), "No request should be sent");
         }
 
         @Test
-        @DisplayName("Should reject internal network IPs")
-        void shouldRejectInternalNetworkIps() {
-            assertFalse(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://192.168.1.1:9443/config")));
+        @DisplayName("Should refuse a query even if the gateway accepts path parameters")
+        void shouldRefuseQuery() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            sendTestRequest("/api/cars?color=red").statusCode(400);
+
+            assertNull(sentTestRequest.get(), "The gateway should not get the request");
         }
 
         @Test
-        @DisplayName("Should reject URI with null host")
-        void shouldRejectNullHost() {
-            assertFalse(GatewayProxyServlet.isLocalhostTarget(URI.create("/config")));
+        @DisplayName("Should check the address of an issuer strictly in any case")
+        void shouldCheckIssuerStrictly() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("""
+                            {"issuerUrl":"https://keycloak:8443/realms;x=1"}""")
+                    .when()
+                    .post("/gateway/discover-token-endpoint")
+                    .then()
+                    .statusCode(400)
+                    .body("error", containsString("Matrix parameter"));
         }
 
         @Test
-        @DisplayName("Should reject bracketed non-loopback IPv6")
-        void shouldRejectBracketedNonLoopbackIpv6() {
-            // startsWith('[') && endsWith(']') is true, but the normalized host is not a loopback.
-            assertFalse(GatewayProxyServlet.isLocalhostTarget(URI.create("http://[fe80::1]:9443/x")));
-        }
+        @DisplayName("Should check the address of a token endpoint strictly in any case")
+        void shouldCheckTokenEndpointStrictly() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
 
-        @ParameterizedTest(name = "{0}")
-        @ValueSource(strings = {"LOCALHOST", "LocalHost", "localHOST"})
-        @DisplayName("Should allow localhost regardless of case, matching the sibling host guards")
-        void shouldAllowLocalhostCaseInsensitively(String host) {
-            // Host components are case-insensitive; extractHost and isAllowedTokenEndpointHost
-            // both lowercase before comparing, so this guard must agree with them.
-            assertTrue(GatewayProxyServlet.isLocalhostTarget(
-                    URI.create("http://" + host + ":9443/config")));
+            handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("""
+                            {"tokenEndpointUrl":"https://keycloak:8443/realms;x=1/token",\
+                            "grantType":"client_credentials","clientId":"c","clientSecret":"s"}""")
+                    .when()
+                    .post("/gateway/token-fetch")
+                    .then()
+                    .statusCode(400)
+                    .body("error", containsString("Matrix parameter"));
         }
     }
 

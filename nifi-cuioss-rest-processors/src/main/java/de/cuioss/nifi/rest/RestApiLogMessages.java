@@ -26,7 +26,8 @@ import lombok.experimental.UtilityClass;
  * <p>
  * Identifier ranges:
  * <ul>
- *   <li>INFO 1-22: server lifecycle, route matching, request processing, proxy configuration</li>
+ *   <li>INFO 1-23: server lifecycle, route matching, request processing, proxy configuration,
+ *       request checks</li>
  *   <li>WARN 100-126: auth failures, validation failures, back-pressure, tracking-store errors,
  *       malformed status-error input</li>
  *   <li>ERROR 200-203: server start/stop failures, handler errors, FlowFile creation failures</li>
@@ -170,6 +171,13 @@ public final class RestApiLogMessages {
                 .prefix(PREFIX)
                 .identifier(22)
                 .template("Forwarded resolution configured: trusted-proxies=%s, security-config preset=%s")
+                .build();
+
+        public static final LogRecord REQUEST_CHECKS_CONFIGURED = LogRecordModel.builder()
+                .prefix(PREFIX)
+                .identifier(23)
+                .template("Request checks configured: allow-path-parameters=%s, allow-line-breaks-in-parameter-values=%s, "
+                        + "allow-encoded-line-breaks-in-headers=%s, fail-on-suspicious-patterns=%s")
                 .build();
 
     }

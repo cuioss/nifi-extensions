@@ -968,7 +968,8 @@
               "rest.gateway.proxy.context-path.whitelist": "/nifi-proxy",
               "rest.gateway.proxy.context-path.trust-all": "true",
               "rest.gateway.proxy.trusted-proxies": "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16",
-              "rest.gateway.proxy.security-config.preset": "defaults"
+              "rest.gateway.proxy.security-config.preset": "defaults",
+              "rest.gateway.security-config.allow-encoded-line-breaks-in-headers": "true"
             },
             "propertyDescriptors": {
               "rest.gateway.listening.port": {
@@ -1018,6 +1019,11 @@
               },
               "rest.gateway.proxy.security-config.preset": {
                 "name": "rest.gateway.proxy.security-config.preset",
+                "identifiesControllerService": false,
+                "sensitive": false
+              },
+              "rest.gateway.security-config.allow-encoded-line-breaks-in-headers": {
+                "name": "rest.gateway.security-config.allow-encoded-line-breaks-in-headers",
                 "identifiesControllerService": false,
                 "sensitive": false
               }

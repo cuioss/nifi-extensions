@@ -31,7 +31,7 @@ The `JwtIssuerConfigService` manages issuer configuration and token validation s
 
 |jwt.validation.maximum.token.size
 |16384
-|Maximum token size in bytes
+|Maximum token size in bytes. The REST gateway refuses a token of more than about 8 KB in any case, see <<request-checks,Checks of Incoming Requests>>.
 |Yes
 
 |jwt.validation.allowed.algorithms
@@ -302,12 +302,111 @@ issuer.keycloak.issuer=https://auth.example.com/realms/my-realm
 |defaults
 |Security posture for the forwarded-header sanitization pipeline: `strict` (tightest restrictions), `lenient` (maximum compatibility, trusted environments only), or `defaults` (balanced). Governs how the `X-Forwarded-*` / `Forwarded` header values are sanitized before they are honored. See <<reverse-proxy-forwarded-header-resolution,Reverse-Proxy / Forwarded Header Resolution>>.
 |No
+
+|rest.gateway.security-config.allow-path-parameters
+|false
+|Whether the path of a request may contain a `;` (or `%3B`). See <<request-checks,Checks of Incoming Requests>>.
+|No
+
+|rest.gateway.security-config.allow-line-breaks-in-parameter-values
+|false
+|Whether a query value may contain a line break. See <<request-checks,Checks of Incoming Requests>>.
+|No
+
+|rest.gateway.security-config.allow-encoded-line-breaks-in-headers
+|false
+|Whether a header value may contain `%0D` or `%0A`. See <<request-checks,Checks of Incoming Requests>>.
+|No
+
+|rest.gateway.security-config.fail-on-suspicious-patterns
+|true
+|Whether to refuse header values and query values that start with a scheme such as `javascript:`. See <<request-checks,Checks of Incoming Requests>>.
+|No
 |===
 
 NOTE: The `/metrics` management endpoint backs the custom UI Metrics view and
 also publishes its gateway counters to NiFi-native monitoring endpoints. See
 link:metrics-api.adoc[Metrics API] for the full endpoint contract, response
 schemas, and the recommended external-monitoring surface.
+
+[#request-checks]
+=== Checks of Incoming Requests
+
+Before the gateway looks for a route, it checks the path, the query values and the header
+values of a request with the strict preset of
+https://github.com/cuioss/cui-http[cui-http]. It does not check:
+
+* the names of query parameters and headers
+* the values of eight headers for credentials, because these headers never reach the flow: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `API-Key`, `X-API-Token` and `X-Auth-Token`
+* further values of a repeated query parameter, because only the first one reaches the flow
+
+Every other header is checked and reaches the flow, also if it carries a credential.
+
+A request that breaks a rule is answered with 400, and the `detail` of the answer names the
+reason. The log entry `REST-109` is more precise. It names the part of the request and what
+was found there, for example:
+
+----
+[HEADER_VALUE]: Invalid character detected - Percent-encoded line break (U+000D) at position 24
+----
+
+The counters `gateway.http.security.*` count such requests (see link:metrics-api.adoc[Metrics API]).
+
+Four of the rules can refuse a request that a client sends for a good reason. Each of
+them has a property, and the default is the strict value:
+
+[cols="3,3,2,4",options="header"]
+|===
+|`rest.gateway.security-config.*` |Refused by default |Reason in the answer |Risk of the other value
+
+|`allow-path-parameters` = `false`
+|A path that contains `;` or `%3B`, for example `/cars;color=red` or `/app;jsessionid=1`
+|Matrix parameter detected in URL path
+|For the gateway, the `;` and what follows it belong to the path. `/api/admin;x=1` does not match the route `/api/admin`, but it can match a placeholder route such as `/api/{name}` that needs no token. Many servers remove the part from the `;` on. If the flow passes the path on to one of them, the request arrives there as `/api/admin`. The `;` also reaches the attributes `rest.api.pathparam.*`, so a flow that builds SQL or a command from them has to escape it.
+
+|`allow-line-breaks-in-parameter-values` = `false`
+|A query value that contains a line break
+|Control characters detected
+|The FlowFile attribute contains a real line break. Whatever writes it into a log, a response header or a script has to escape it.
+
+|`allow-encoded-line-breaks-in-headers` = `false`
+|A header value that contains `%0D` or `%0A`, for example a `Referer` whose address contains a form field with several lines
+|Invalid character detected
+|The FlowFile attribute contains the encoded form. Whatever decodes it gets a line break.
+
+|`fail-on-suspicious-patterns` = `true`
+|A header value that starts with `javascript:` or `vbscript:`, and a query value that starts with `javascript:`, `vbscript:`, `data:` or `file:`
+|Suspicious pattern detected
+|Such a value reaches the FlowFile attributes. A web page that uses it as a link runs the script, and a program that loads it as an address may read a local file.
+|===
+
+A rule without a property can have the same reason: an umlaut in a header value also leads to
+`Invalid character detected`. So look at `REST-109` before you relax a rule.
+
+NOTE: The gateway decodes query values twice. So a space, an umlaut, `%` or `<` in a query
+value only passes if the client encodes it twice, for example `%2520` instead of `%20` for a
+space. A plus sign passes as `%2B`, but the flow gets a space; it needs `%252B`. For a line
+break, `allow-line-breaks-in-parameter-values` has to be `true` as well. The usual form
+`%0D%0A` is refused in any case.
+
+All other rules are fixed. The most important ones:
+
+* The path must not contain a `..` segment. A query value must not contain one that belongs to a path, such as `../` or `/..`.
+* The path, each query value and each header value may have at most 1,024 characters. For the path, the encoded form counts.
+* A header value may only contain ASCII characters.
+
+The embedded server refuses some requests before these checks. The answer is an HTML page
+then, and there is neither a log entry nor a counter. For example:
+
+* 400 for a path that contains `%2F`, `%5C`, `%25`, `..;`, `//` or an encoded control character such as `%0A`
+* 400 if the gateway uses TLS and its certificate does not contain the host name of the request, for example behind a proxy that passes on the public host name
+* 414 if the first line of the request has more than about 8 KB
+* 431 if all header lines together have more than about 8 KB, for example because of a long token
+
+The *Endpoint Tester* of the custom UI sends requests to the configured routes. It reads
+`allow-path-parameters` from the processor, so it can test a route whose path contains a `;`
+if the gateway accepts it. The tester does not resolve references to NiFi parameters: if the
+value of the property is one, it refuses such a path.
 
 [#reverse-proxy-forwarded-header-resolution]
 === Reverse-Proxy / Forwarded Header Resolution
@@ -686,7 +785,7 @@ The Custom UI backend provides REST endpoints shared by both processors:
 
 |`/nifi-api/processors/jwt/gateway/config` |GET |Retrieves current route configuration
 |`/nifi-api/processors/jwt/gateway/metrics` |GET |Retrieves metrics from the gateway `/metrics` endpoint (see link:metrics-api.adoc[Metrics API])
-|`/nifi-api/processors/jwt/gateway/test` |POST |Sends test requests to the gateway (SSRF-protected)
+|`/nifi-api/processors/jwt/gateway/test` |POST |Sends a test request to the gateway of the processor, and to no other host or port. The path has to start with `/` and must not contain a query
 |`/nifi-api/processors/jwt/gateway/token-fetch` |POST |Proxies an OAuth token request to the IDP
 |`/nifi-api/processors/jwt/gateway/discover-token-endpoint` |POST |Fetches OIDC discovery for the token endpoint
 |`/nifi-api/processors/jwt/gateway/health` |GET |Proxies to gateway `/health` endpoint

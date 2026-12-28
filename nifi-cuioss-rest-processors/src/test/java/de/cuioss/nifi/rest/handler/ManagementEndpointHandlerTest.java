@@ -16,7 +16,9 @@
  */
 package de.cuioss.nifi.rest.handler;
 
+import de.cuioss.http.security.config.SecurityConfiguration;
 import de.cuioss.http.security.monitoring.SecurityEventCounter;
+import de.cuioss.http.security.pipeline.PipelineFactory;
 import de.cuioss.nifi.jwt.test.TestJwtIssuerConfigService;
 import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
 import de.cuioss.nifi.rest.config.AuthMode;
@@ -95,7 +97,8 @@ class ManagementEndpointHandlerTest {
 
         handler = new GatewayRequestHandler(
                 handlers, configService, GLOBAL_MAX_REQUEST_SIZE,
-                httpSecurityEvents, gatewaySecurityEvents,
+                PipelineFactory.createCommonPipelines(SecurityConfiguration.strict(), httpSecurityEvents),
+                gatewaySecurityEvents,
                 ForwardedRequestResolver.secureDefault(), false);
 
         server = LoopbackServer.start(handler);
@@ -382,7 +385,8 @@ class ManagementEndpointHandlerTest {
                     Set.of(), Set.of()));
             localOnlyHandler = new GatewayRequestHandler(
                     handlers, configService, GLOBAL_MAX_REQUEST_SIZE,
-                    new SecurityEventCounter(), new GatewaySecurityEvents(),
+                    PipelineFactory.createCommonPipelines(SecurityConfiguration.strict(), new SecurityEventCounter()),
+                    new GatewaySecurityEvents(),
                     ForwardedRequestResolver.secureDefault(), false);
 
             localOnlyServer = LoopbackServer.start(localOnlyHandler);

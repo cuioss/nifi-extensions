@@ -95,7 +95,7 @@ State of 28 December 2026.
 Each finding named here has a note *Since the review*.
 What stands before this note still describes commit `35bcb05`.
 
-One finding is fixed, and eight are partly fixed:
+One finding is fixed, and fourteen are partly fixed:
 
 [cols="2,4,4"]
 |===
@@ -110,8 +110,16 @@ One finding is fixed, and eight are partly fixed:
 | npm packages can still change the files that are published.
 
 | xref:code-review-rest-gateway.adoc#_gw_129[GW-129], MAJOR
-| A line break in a query value no longer gets through by being encoded twice.
+| By default, a line break in a query value no longer gets through by being encoded twice.
 | Ordinary values are still refused or changed.
+
+| xref:test-quality-java.adoc#_tqj_101[TQJ-101], MAJOR
+| New tests fail if the gateway stops checking the path, the query values or the header values, or if it uses a weaker preset.
+| Most of the 226 attack cases still pass without any check.
+
+| xref:code-review-ui.adoc#_ui_119[UI-119], MAJOR
+| A test request only goes to the selected gateway, and to no other host or port.
+| A token request can still go to another port of the identity provider.
 
 | xref:build-ci-container-review.adoc#_bld_115[BLD-115], MINOR
 | A release waits until Maven Central has accepted the files. The tag and the GitHub release come only after that.
@@ -130,18 +138,33 @@ One finding is fixed, and eight are partly fixed:
 | Wide letters and `.` are still rewritten, so a request can still pass a rule of the proxy.
 
 | xref:code-review-rest-gateway.adoc#_gw_133[GW-133], MINOR
-| A path with `;` is refused.
+| By default, a path with `;` is refused.
 | Upper case or a space at the end still lead to the anonymous route.
+
+| xref:code-review-rest-gateway.adoc#_gw_131[GW-131], MINOR
+| The reference describes the rules and the limits. Four of the rules have a property that relaxes them.
+| Since the update of cui-http, the gateway refuses more requests than before. Long tokens and long headers are still refused, and no property raises these limits.
 
 | xref:test-quality-java.adoc#_tqj_108[TQJ-108], MINOR
 | A gateway that ignores its listening host makes a test fail.
 | TLS, the settings of the key download and the shutdown of the service can still be ignored without a red test.
+
+| xref:code-review-rest-gateway.adoc#_gw_132[GW-132], MINOR
+| The reference describes that the host name must be in the certificate.
+| The gateway still ignores a truststore, and nothing says so.
+
+| xref:documentation-review.adoc#_doc_115[DOC-115], MINOR
+| The error reference says that Jetty refuses some requests itself, with an HTML page.
+| The other differences and the missing causes.
+
+| xref:documentation-review.adoc#_doc_140[DOC-140], INFO
+| The reference describes the limits for paths, query values and headers.
+| The other smaller points.
 |===
 
 These findings are still open, but something around them has changed:
 
 * xref:security-review.adoc#_sec_114[SEC-114]: cui-http can now limit the time for the complete answer. But token-sheriff, which downloads the keys, does not use this yet.
-* xref:code-review-rest-gateway.adoc#_gw_131[GW-131]: the gateway now refuses some paths, query values and headers that it accepted before. No document mentions this, and it belongs in the notes of the next release. Most of these rules can be configured in cui-http, but not in NiFi. NiFi must offer this configuration as well.
 * xref:build-ci-container-review.adoc#_bld_130[BLD-130]: logs and reports are still public. But if publishing them fails, this step can now be repeated without running the tests again.
 * xref:security-review.adoc#_sec_109[SEC-109], xref:code-review-rest-gateway.adoc#_gw_116[GW-116], xref:code-review-ui.adoc#_ui_121[UI-121] and xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102]: single statements no longer fit, because cui-http 3.4 refuses more.
 
@@ -173,7 +196,7 @@ It puts two deadlines first, then small changes with a large effect.
 * The test for key addresses in the UI can block NiFi's web interface (xref:security-review.adoc#_sec_115[SEC-115]).
 * A YAML file with an unexpected shape can keep NiFi from starting (xref:code-review-jwt-core.adoc#_core_108[CORE-108]).
 . *Rights and access rules in the UI*
-* A NiFi user who may only view a processor can send requests that count as local (xref:code-review-ui.adoc#_ui_116[UI-116]), and can reach other services on the NiFi host (xref:code-review-ui.adoc#_ui_119[UI-119]). For the test of key addresses, any NiFi login is enough (xref:code-review-ui.adoc#_ui_147[UI-147]).
+* A NiFi user who may only view a processor can send requests that count as local (xref:code-review-ui.adoc#_ui_116[UI-116]), and can reach other ports of the identity provider (xref:code-review-ui.adoc#_ui_119[UI-119]). For the test of key addresses, any NiFi login is enough (xref:code-review-ui.adoc#_ui_147[UI-147]).
 * The UI confirms changes of access rules that did not happen, or brings old rules back (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_128[UI-128], xref:code-review-ui.adoc#_ui_148[UI-148]).
 . *Needs a decision*
 * Should local requests pass without a token by default (xref:code-review-rest-gateway.adoc#_gw_105[GW-105])?
@@ -186,7 +209,7 @@ It puts two deadlines first, then small changes with a large effect.
 . *For users*
 * Correct the quick start (xref:documentation-review.adoc#_doc_101[DOC-101]), and the place where the page of the JWT processor saves issuers (xref:code-review-ui.adoc#_ui_101[UI-101]).
 * Say in the documentation that an update replaces both NAR files, the packages that NiFi loads. Otherwise the old token library stays in use (xref:build-ci-container-review.adoc#_bld_106[BLD-106]).
-* Offer the settings of cui-http for the new, stricter checks as properties of the gateway, best before the next release, because that release brings these checks to all users (xref:code-review-rest-gateway.adoc#_gw_131[GW-131]).
+* Name the requests that the gateway refuses since the update of cui-http in the notes of the next release, together with the four properties that can allow some of them, because that release brings the stricter checks to all users (xref:code-review-rest-gateway.adoc#_gw_131[GW-131]).
 
 == Reports
 
@@ -206,7 +229,7 @@ It puts two deadlines first, then small changes with a large effect.
 |===
 
 The numbers are those of the review.
-One MINOR finding is fixed by now, and two MAJOR and six MINOR findings are partly fixed, see <<_done,Done since the review>>.
+One MINOR finding is fixed by now, and four MAJOR, nine MINOR and one INFO finding are partly fixed, see <<_done,Done since the review>>.
 
 xref:follow-up-august-2026.adoc[What became of the August findings] shows the state of all 119 findings of the review of 15 August 2026.
 
@@ -266,7 +289,7 @@ They rest on the definitions of the shared workflows, on the sources of cui-http
 The requests of the findings on query values and paths were sent to the gateway once more, together with new ones for headers, first with cui-http 3.2 and then with 3.4.
 One more reviewer tried to disprove the new texts, in two rounds: first 54 of 70 statements held, then 137 of 142.
 The others were checked at the source and corrected, and four missing notes were added.
-The part of xref:code-review-rest-gateway.adoc#_gw_131[GW-131] about the settings of cui-http came later. Each setting was tried at the gateway, but no second reviewer has checked this part.
+The part of xref:code-review-rest-gateway.adoc#_gw_131[GW-131] about the settings of cui-http came later, and the properties for them on 28 December. Each of them was tried at the gateway, and a second reviewer checked the code, the tests and the texts.
 The notes on xref:test-quality-java.adoc#_tqj_108[TQJ-108] and xref:test-quality-java.adoc#_tqj_115[TQJ-115] came on 28 December, together with the repair. Three mistakes were built into the code to see whether the new tests notice them, and they noticed all three.
 
 === Limits

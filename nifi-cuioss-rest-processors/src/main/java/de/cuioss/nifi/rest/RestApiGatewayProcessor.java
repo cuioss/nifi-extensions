@@ -18,9 +18,12 @@ package de.cuioss.nifi.rest;
 
 import de.cuioss.http.forwarded.ForwardedResolverConfig;
 import de.cuioss.http.security.monitoring.SecurityEventCounter;
+import de.cuioss.http.security.pipeline.PipelineFactory;
+import de.cuioss.http.security.pipeline.PipelineFactory.PipelineSet;
 import de.cuioss.nifi.jwt.config.ConfigurationManager;
 import de.cuioss.nifi.jwt.config.JwtIssuerConfigService;
 import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
+import de.cuioss.nifi.jwt.util.RequestSecurityConfig;
 import de.cuioss.nifi.jwt.util.TokenClaimMapper;
 import de.cuioss.nifi.rest.config.AuthMode;
 import de.cuioss.nifi.rest.config.RouteConfiguration;
@@ -117,7 +120,11 @@ public class RestApiGatewayProcessor extends AbstractProcessor {
             RestApiGatewayConstants.Properties.PROXY_CONTEXT_PATH_WHITELIST,
             RestApiGatewayConstants.Properties.PROXY_CONTEXT_PATH_TRUST_ALL,
             RestApiGatewayConstants.Properties.PROXY_TRUSTED_PROXIES,
-            RestApiGatewayConstants.Properties.PROXY_SECURITY_CONFIG_PRESET);
+            RestApiGatewayConstants.Properties.PROXY_SECURITY_CONFIG_PRESET,
+            RestApiGatewayConstants.Properties.SECURITY_ALLOW_PATH_PARAMETERS,
+            RestApiGatewayConstants.Properties.SECURITY_ALLOW_LINE_BREAKS_IN_PARAMETER_VALUES,
+            RestApiGatewayConstants.Properties.SECURITY_ALLOW_ENCODED_LINE_BREAKS_IN_HEADERS,
+            RestApiGatewayConstants.Properties.SECURITY_FAIL_ON_SUSPICIOUS_PATTERNS);
 
     final JettyServerManager serverManager = new JettyServerManager();
     /** Injectable for testing — when null, a new instance is created in onScheduled. */
@@ -371,7 +378,8 @@ public class RestApiGatewayProcessor extends AbstractProcessor {
 
         boolean contextPathHonoringConfigured = trustAllProxyContextPaths || !allowedContextPaths.isEmpty();
         var gatewayHandler = new GatewayRequestHandler(handlers, configService, maxRequestSize,
-                httpSecurityEvents, gatewaySecurityEvents, forwardedResolver, contextPathHonoringConfigured);
+                createSecurityPipelines(context, httpSecurityEvents), gatewaySecurityEvents, forwardedResolver,
+                contextPathHonoringConfigured);
 
         // Resolve optional SSL context for HTTPS
         SSLContextProvider sslProvider = context.getProperty(
@@ -385,6 +393,24 @@ public class RestApiGatewayProcessor extends AbstractProcessor {
         serverManager.start(port, host, gatewayHandler, sslContext);
 
         LOGGER.info(RestApiLogMessages.INFO.PROCESSOR_INITIALIZED);
+    }
+
+    /**
+     * Builds the checks of the path, the query values and the header values of a request. Any client can
+     * reach the gateway, so they are strict, apart from the rules that the operator relaxes with the
+     * properties of {@link RequestSecurityConfig}.
+     *
+     * @param context            the source of the properties
+     * @param httpSecurityEvents counts the refused requests
+     * @return the checks for the {@link GatewayRequestHandler}
+     */
+    private static PipelineSet createSecurityPipelines(ProcessContext context,
+            SecurityEventCounter httpSecurityEvents) {
+        var checks = RequestSecurityConfig.from(name -> context.getProperty(name).getValue());
+        LOGGER.info(RestApiLogMessages.INFO.REQUEST_CHECKS_CONFIGURED, checks.allowPathParameters(),
+                checks.allowLineBreaksInParameterValues(), checks.allowEncodedLineBreaksInHeaders(),
+                checks.failOnSuspiciousPatterns());
+        return PipelineFactory.createCommonPipelines(checks.toSecurityConfiguration(), httpSecurityEvents);
     }
 
     /**

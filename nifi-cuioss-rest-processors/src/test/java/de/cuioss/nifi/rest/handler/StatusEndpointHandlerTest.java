@@ -16,7 +16,9 @@
  */
 package de.cuioss.nifi.rest.handler;
 
+import de.cuioss.http.security.config.SecurityConfiguration;
 import de.cuioss.http.security.monitoring.SecurityEventCounter;
+import de.cuioss.http.security.pipeline.PipelineFactory;
 import de.cuioss.nifi.jwt.test.TestJwtIssuerConfigService;
 import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
 import de.cuioss.nifi.rest.config.AuthMode;
@@ -104,7 +106,8 @@ class StatusEndpointHandlerTest {
                 null, gatewaySecurityEvents));
 
         var handler = new GatewayRequestHandler(handlers, configService, GLOBAL_MAX_REQUEST_SIZE,
-                httpSecurityEvents, gatewaySecurityEvents,
+                PipelineFactory.createCommonPipelines(SecurityConfiguration.strict(), httpSecurityEvents),
+                gatewaySecurityEvents,
                 ForwardedRequestResolver.secureDefault(), false);
 
         server = LoopbackServer.start(handler);
@@ -346,7 +349,8 @@ class StatusEndpointHandlerTest {
                     new StatusEndpointHandler(store, true,
                             Set.of(AuthMode.LOCAL_ONLY, AuthMode.BEARER), Set.of(), Set.of(), maxAdditionalFields)));
             var handler = new GatewayRequestHandler(handlers, configService, GLOBAL_MAX_REQUEST_SIZE,
-                    httpSecurityEvents, gatewaySecurityEvents,
+                    PipelineFactory.createCommonPipelines(SecurityConfiguration.strict(), httpSecurityEvents),
+                    gatewaySecurityEvents,
                     ForwardedRequestResolver.secureDefault(), false);
             return LoopbackServer.start(handler);
         }
@@ -469,7 +473,8 @@ class StatusEndpointHandlerTest {
                     new StatusEndpointHandler(store, true,
                             Set.of(AuthMode.LOCAL_ONLY, AuthMode.BEARER), Set.of(), Set.of(), 20)));
             var handler = new GatewayRequestHandler(handlers, configService, GLOBAL_MAX_REQUEST_SIZE,
-                    httpSecurityEvents, gatewaySecurityEvents,
+                    PipelineFactory.createCommonPipelines(SecurityConfiguration.strict(), httpSecurityEvents),
+                    gatewaySecurityEvents,
                     ForwardedRequestResolver.secureDefault(), false);
             try (var srv = LoopbackServer.start(handler)) {
                 var response = httpClient.send(

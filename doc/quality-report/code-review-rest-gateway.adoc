@@ -4,7 +4,7 @@
 
 Scope: the production code of `nifi-cuioss-rest-processors`, reviewed at commit `35bcb05`.
 How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
-Notes *Since the review* show the state of 27 December 2026.
+Notes *Since the review* show the state of 28 December 2026.
 
 Short names used below, all under `nifi-cuioss-rest-processors/src/main/java/de/cuioss/nifi/rest/`: *RGP* is `RestApiGatewayProcessor`, *GRH* is `handler/GatewayRequestHandler`, *Routes* is `config/RouteConfigurationParser`.
 
@@ -334,6 +334,9 @@ Clients that encode twice today will be refused afterwards; mention this in the 
 The other lines of the table have not changed: ordinary values are still refused or altered, and `<b>` still gets through if it is encoded twice, as does a tab.
 The recommendation stays the same.
 With the raw value, the pipeline now refuses encoded line breaks by itself, so only the tab still needs a check.
+
+The property `rest.gateway.security-config.allow-line-breaks-in-parameter-values` can allow line breaks again (<<_gw_131,GW-131>>).
+As long as the gateway decodes twice, this only helps clients that encode twice: `?a=x%0d%0ay` is still answered with 400 (executed).
 
 [[_gw_130]]
 === GW-130 — 200 clients that send their body slowly stop the gateway
@@ -702,10 +705,11 @@ Common headers with tokens are missing, for example `X-Forwarded-Access-Token`, 
 *Recommendation:* turn it around: forward only headers the operator has listed, or make the list extensible.
 
 [[_gw_131]]
-=== GW-131 — Tokens above about 8 KB and headers above 1,024 characters are refused, although the reference promises 16 KB
+=== GW-131 — Tokens above about 8 KB and headers above 1,024 characters are refused, although the reference promises 16 KB (partly fixed)
 
 * Severity: MINOR | Category: correctness, documentation | Evidence: executed
 * Location: `server/JettyServerManager.java:135-160`; GRH `:201-204`, `:541-543`; `doc/reference/configuration.adoc:32-35`
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 The reference describes `Maximum Token Size` with a default of 16,384 bytes.
 In the gateway neither the default nor any other value above about 8,000 can take effect.
@@ -728,8 +732,7 @@ Two more limits come from the strict preset of the HTTP library and are not docu
 Pass the size to the library as `maxPayloadSize` as well.
 Document all these limits.
 
-*Since the review:* with cui-http 3.4 (#759), the gateway answers more requests with 400 than before (executed).
-No document mentions these rules either:
+*Since the review:* with cui-http 3.4 (#759), the gateway answers more requests with 400 than before (executed):
 
 * a path with `;`, for example `;jsessionid=1`, or with `..` at the end,
 * a query value with a line break that is encoded twice (<<_gw_129,GW-129>>), with `/..` at the end, or with a `..` before a `;`,
@@ -741,50 +744,50 @@ If `trusted-proxies` is set, there is one more change: with a malformed `Forward
 
 Mention all this in the notes of the next release, because clients that work with 0.8.1 can be affected.
 
-*Most of these rules can be configured in cui-http, and NiFi must offer this configuration as well.*
-Today it does not.
-The gateway always uses the strict preset (GRH `:203-204`), and no property changes that: `rest.gateway.proxy.security-config.preset` applies only to the forwarded headers.
-So an operator cannot allow a request that is refused since the update, even if a client depends on it.
-
-Each of these settings was tried at the gateway, with all others left strict (executed):
+*The gateway now has a property for four of these rules.*
+By default, all of them stay strict.
+A new section of the reference, "Checks of Incoming Requests", describes the rules, the properties with their risks, and the limits.
+Each property was tried at the gateway, with all others left strict (executed):
 
 [cols="3,3,4", options="header"]
 |===
-|Refused since the update |Setting in `SecurityConfiguration` that allows it |What it means
+|Refused since the update |Property that allows it (`rest.gateway.security-config.*`) |What it means
 
 |`;` or `%3B` in a path
-|`allowPathParameters`
+|`allow-path-parameters`
 |`/api/admin;x=1` reaches the anonymous route again (<<_gw_133,GW-133>>).
 
 |Line break in a query value
-|`allowLineBreaksInParameterValues`
-|The attribute contains a real line break.
+|`allow-line-breaks-in-parameter-values`
+|The attribute contains a real line break. It only passes if the client encodes it twice, because the gateway decodes twice (<<_gw_129,GW-129>>).
 
 |`%0d` or `%0a` in a header value
-|`allowEncodedLineBreaksInHeadersAndCookies`
+|`allow-encoded-line-breaks-in-headers`
 |The attribute contains the encoded form. Whoever decodes it gets a line break.
 
 |`javascript:` or `vbscript:` at the start of a header value
-|`failOnSuspiciousPatterns`, set to `false`
+|`fail-on-suspicious-patterns`, set to `false`
 |Query values that start with `javascript:`, `vbscript:`, `data:` or `file:` are accepted as well.
 |===
+
+The Endpoint Tester of the UI follows the property for `;`, so it can test a route whose path contains one.
+The other three make no difference there: the tester refuses every query, as before, and leaves the headers to the gateway.
 
 The other new rules are fixed, even in the preset `lenient()`: those for `..`, for U+2028 and for a malformed `Forwarded` header (executed).
 For `%2F` and `%5C` in a path there is a setting as well (`allowEncodedPathSeparators`), but in the gateway it has no effect, because Jetty refuses such a path first (executed).
 
-What NiFi needs:
+Still open:
 
-* A property of the processor for each setting in the table, with the strict value as the default. A choice of presets is not enough: only `lenient()` allows `;`, and it relaxes the other three rules as well.
-* An entry for each property in `doc/reference/configuration.adoc` that names the risk.
-* The same settings in the Endpoint Tester of the UI. It checks the path with the strict preset, too (`GatewayProxyServlet.java:166-167`, `:354`), and would otherwise refuse paths that the gateway then accepts.
-
-The limit of 1,024 characters for header and query values belongs to the same configuration (`maxHeaderValueLength` and `maxParameterValueLength`, executed), so it can get properties in the same way.
+* Jetty accepts about 8 KB for all header lines together, and the token library accepts 8 KB for the content of a token. Nothing in NiFi raises these limits, so a larger `Maximum Token Size` still has no effect. The reference names the limit of Jetty now.
+* Headers that are too large still lead to an HTML page, and neither the log nor the metrics mention them.
+* The limit of 1,024 characters has no property, and neither has the rule that a header value may only contain ASCII characters. Both belong to the same configuration of cui-http (`maxHeaderValueLength`, `maxParameterValueLength` and `allowExtendedAscii`, executed), so they can get properties in the same way.
 
 [[_gw_132]]
-=== GW-132 — With TLS, a truststore has no effect, and requests with another host name are refused
+=== GW-132 — With TLS, a truststore has no effect, and requests with another host name are refused (partly fixed)
 
 * Severity: MINOR | Category: security, hidden trap | Evidence: executed
 * Location: `server/JettyServerManager.java:146-154`; `RestApiGatewayConstants.java:94-101`
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 *Client certificates.* The gateway never asks the client for a certificate.
 If the SSL Context Service has a truststore, nothing says that it is ignored: no property, no WARN, and no sentence in the two places of the documentation that mention HTTPS (`doc/guides/QuickStart.adoc:67-68`, `doc/reference/configuration.adoc:171-173`).
@@ -799,6 +802,9 @@ NiFi's own HTTP processors check the host name in the same way, so this is not a
 
 *Recommendation:* add a property "Client Authentication" like the one of `ListenHTTP`, or log a WARN when a truststore is configured.
 Document the check of the host name.
+
+*Since the review:* the reference describes the check of the host name, in the section "Checks of Incoming Requests".
+The behaviour has not changed, and a truststore is still ignored without a message.
 
 [[_gw_133]]
 === GW-133 — Another spelling of a protected path can reach an anonymous placeholder route (partly fixed)
@@ -824,7 +830,11 @@ Many servers remove `;x=1` or ignore upper and lower case, and there the request
 *Recommendation:* reject paths with `;`, and add a warning to the documentation of placeholder routes.
 
 *Since the review:* with cui-http 3.4 (#759), the gateway answers a path that contains `;` or `%3B` with 400 (executed).
-`/api/ADMIN` and `/api/admin%20` still reach the anonymous route (executed), and the documentation still has no warning.
+`/api/ADMIN` and `/api/admin%20` still reach the anonymous route (executed).
+
+The property `rest.gateway.security-config.allow-path-parameters` can allow the `;` again (<<_gw_131,GW-131>>), and then `/api/admin;x=1` reaches the anonymous route as before.
+The property and the reference warn of this.
+For upper case and spaces, the documentation still has no warning.
 
 [[_gw_136]]
 === GW-136 — With "Execution: Primary node", the other nodes of a cluster accept requests that are never processed

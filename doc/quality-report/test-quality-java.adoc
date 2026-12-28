@@ -93,10 +93,11 @@ It comes from reading those tests, not from running them.
 == Major findings
 
 [[_tqj_101]]
-=== TQJ-101 — The attack tests do not show that the input checks work
+=== TQJ-101 — The attack tests do not show that the input checks work (partly fixed)
 
 * Severity: MAJOR | Category: false feeling of security | Evidence: executed
 * Location: `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/handler/GatewayRequestHandlerTest.java:179-187`, `:741-821`; `nifi-cuioss-rest-processors/src/test/java/de/cuioss/nifi/rest/RestApiGatewayProcessorTest.java:492-549`; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/ComponentInfoServletTest.java:320-334`; `nifi-cuioss-ui/src/test/java/de/cuioss/nifi/ui/servlets/JwtVerificationServletTest.java:747-765`
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 Attack databases feed 226 cases into the gateway and into the processor identifier of two UI servlets.
 They look like the strongest part of the suite, and they are the weakest.
@@ -131,6 +132,12 @@ A reader who sees 226 attack cases will assume the opposite.
 Let a case fail when its request did not reach the gateway, and move the cases that Jetty refuses to one small test of their own.
 Add refused header values and one query value that only the strict preset refuses, for example one with 2,000 characters.
 In the UI, let the stand-in record the call and assert that it was not called.
+
+*Since the review:* the gateway has new tests for the rules that can be relaxed (xref:code-review-rest-gateway.adoc#_gw_131[GW-131]).
+They expect the status 400 and the reason in the answer, for the path, for query values and for header values.
+Requests that Jetty refuses itself have a small test of their own.
+Three mistakes of the table above now make them fail (executed): the lenient preset instead of the strict one (19), the path without a check (26) and header values without a check (27).
+The tests with the attack databases and those for the processor identifier have not changed.
 
 [[_tqj_102]]
 === TQJ-102 — No unit test lets the controller service accept or refuse a real token
