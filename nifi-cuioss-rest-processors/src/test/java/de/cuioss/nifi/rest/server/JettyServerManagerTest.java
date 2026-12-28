@@ -282,7 +282,7 @@ class JettyServerManagerTest {
 
             var client = new TestHttpClient();
 
-            assertThrows(Exception.class, () -> client.send(
+            assertThrows(IOException.class, () -> client.send(
                     HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + manager.getPort() + "/test"))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString()));

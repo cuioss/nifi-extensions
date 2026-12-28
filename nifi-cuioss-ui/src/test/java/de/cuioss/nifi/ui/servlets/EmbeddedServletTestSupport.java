@@ -16,8 +16,7 @@
  */
 package de.cuioss.nifi.ui.servlets;
 
-import io.restassured.config.HttpClientConfig;
-import io.restassured.config.RestAssuredConfig;
+import io.restassured.filter.Filter;
 import io.restassured.specification.RequestSpecification;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
@@ -31,6 +30,7 @@ import java.time.Duration;
 import java.util.function.Consumer;
 
 import static io.restassured.RestAssured.given;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * Shared test infrastructure for embedded Jetty + REST Assured servlet tests.
@@ -50,6 +50,18 @@ final class EmbeddedServletTestSupport {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
 
+    /**
+     * Fails the test if the answer is not complete in time. The read timeout of REST Assured is not
+     * enough: with Java 21 and 25 it ends when the headers have arrived, and a missing body still
+     * blocks. So the body is read here, before the deadline.
+     */
+    private static final Filter DEADLINE = (request, response, context) ->
+            assertTimeoutPreemptively(TIMEOUT, () -> {
+                var answer = context.next(request, response);
+                answer.asByteArray();
+                return answer;
+            }, () -> "No complete answer to " + request.getMethod() + " " + request.getURI());
+
     private EmbeddedServletTestSupport() {
         // utility
     }
@@ -62,13 +74,11 @@ final class EmbeddedServletTestSupport {
 
         /**
          * Returns a REST Assured {@link RequestSpecification} bound to this server's
-         * host and port. A request without an answer ends after a timeout.
+         * host and port. A request without a complete answer fails after a timeout.
          * Use this instead of the static {@code given()}.
          */
         RequestSpecification spec() {
-            return given().config(RestAssuredConfig.config().httpClient(
-                    HttpClientConfig.httpClientConfig().connectTimeout(TIMEOUT).readTimeout(TIMEOUT)))
-                    .baseUri("http://" + HOST).port(port);
+            return given().filter(DEADLINE).baseUri("http://" + HOST).port(port);
         }
 
         @Override

@@ -520,7 +520,7 @@ Give the test clients a timeout as well.
 The gateway tests start them with `LoopbackServer`, the UI tests with `EmbeddedServletTestSupport`, and the tests of the processor and of `JettyServerManager` set the listening host.
 In a complete run, 429 servers listened on `127.0.0.1` and one on all interfaces (executed).
 That one belongs to the test of this setting, and it uses a port that no other program holds.
-The retry is gone, and a request without an answer ends after 30 seconds (executed).
+The retry is gone, and a request without a complete answer ends after 30 seconds (executed).
 
 [[_tqj_116]]
 === TQJ-116 — Stand-ins describe a NiFi that does not exist

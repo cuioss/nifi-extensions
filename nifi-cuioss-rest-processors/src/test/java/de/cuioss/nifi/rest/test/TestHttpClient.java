@@ -23,12 +23,16 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+
 /**
  * HTTP client for tests whose requests cannot wait forever.
  * <p>
- * The JDK client has no timeout by default, so one missing answer blocks the whole build. It also
- * offers every plain-text server an upgrade to HTTP/2, which adds headers the test did not set;
- * this client speaks HTTP/1.1, as the gateway does.
+ * The JDK client has no timeout by default, so one missing answer blocks the whole build. The
+ * timeout that a request can have is not enough: with Java 21 and 25 it ends when the headers have
+ * arrived, and a missing body still blocks. The JDK client also offers every plain-text server an
+ * upgrade to HTTP/2, which adds headers the test did not set; this client speaks HTTP/1.1, as the
+ * gateway does.
  */
 public final class TestHttpClient {
 
@@ -55,13 +59,13 @@ public final class TestHttpClient {
     }
 
     /**
-     * Sends a request once and waits for the answer, but not longer than the timeout.
-     *
-     * @throws java.net.http.HttpTimeoutException if no answer arrives in time
+     * Sends a request once and waits for the complete answer. If it is not there in time, the test
+     * fails with an {@link AssertionError}. So a test that expects an {@link IOException} as refusal
+     * cannot take silence for one.
      */
     public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler)
             throws IOException, InterruptedException {
-        return client.send(
-                HttpRequest.newBuilder(request, (name, value) -> true).timeout(TIMEOUT).build(), bodyHandler);
+        return assertTimeoutPreemptively(TIMEOUT, () -> client.send(request, bodyHandler),
+                () -> "No complete answer to " + request.method() + " " + request.uri());
     }
 }
