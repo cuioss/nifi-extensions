@@ -7,7 +7,7 @@ How to read severity, evidence levels and IDs is explained in xref:README.adoc[t
 
 The workflows call reusable workflows of the organization repository `cuioss/cuioss-organization`.
 They were read in exactly the pinned version (v0.51.0).
-Notes *Since the review* describe v0.54.1, which this repository uses since 27 December 2026.
+Notes *Since the review* show the state of 28 December 2026; the workflows are at v0.54.1 since 27 December.
 The archives were inspected as built from this commit.
 No container was started for this review, so statements about running containers follow from the scripts and the image sources.
 
@@ -19,8 +19,10 @@ Against pull requests from outside, the CI pipeline is well protected: every wor
 
 One weak side is what happens after the merge: npm packages run next to the files that are published (xref:security-review.adoc#_sec_116[SEC-116]), and no change needs the approval of a second person (xref:security-review.adoc#_sec_124[SEC-124]).
 At the reviewed commit, the keys for publishing lay there as well; this has been fixed since.
-The other one is local work: the documented commands can test or run an old build without a warning, in four different ways.
-Two findings need attention soon: the test certificate expires on 5 March 2027 and then blocks every code change, and the test environment offers its administration ports to the whole network with published passwords.
+The other one is local work: at the reviewed commit, the documented commands could test or run an old build without a warning, in four different ways.
+One of them has been fixed since (BLD-103).
+One finding needs attention soon: the test environment offers its administration ports to the whole network with published passwords (BLD-105).
+The test certificate, which was about to expire on 5 March 2027, has been renewed since (BLD-104).
 
 == Major findings
 
@@ -77,10 +79,11 @@ That removes the crash and leaves the old JAR files inside the new NAR.
 A check that fails when a library appears twice in a NAR would protect releases as well.
 
 [[_bld_103]]
-=== BLD-103 — `run-and-deploy.sh` never rebuilds the NiFi image
+=== BLD-103 — `run-and-deploy.sh` never rebuilds the NiFi image (fixed)
 
 * Severity: MAJOR | Category: correctness, test validity | Evidence: source, executed (the image on the review machine)
 * Location: `docker/start-nifi.sh:23`, `docker/Dockerfile:1`, `:18`, `integration-testing/README.adoc:150`
+* State: fixed on 28 December 2026, see the note *Since the review*
 
 The script starts NiFi with `docker compose up -d nifi`.
 Compose then builds an image only when none exists; `--build` is passed only in the Maven lanes (`docker/scripts/deploy-and-start.sh:41`).
@@ -96,11 +99,22 @@ The documentation stresses that the script "always rebuilds NARs", which is true
 The NiFi image declares `conf` as a volume, and Compose hands the volume of the old container, with the old flow, properties and truststore, to the new one.
 Print the version of the running NiFi at the end.
 
+*Since the review:* `start-nifi.sh`, which `run-and-deploy.sh` calls, now always builds the image, removes the old NiFi container together with its volumes, and starts a new one (#767).
+When NiFi is up, it prints the version that NiFi reports.
+A trial confirmed what this finding says about the old volume, and that a changed file now reaches NiFi (executed).
+
+The options of the recommendation are not used, because each start with `--renew-anon-volumes` leaves the eight volumes of the old container on the disk (executed).
+
+A new start takes the flow and the settings of the checkout, so changes that were made in the NiFi UI are lost.
+`redeploy-nifi.sh` still restarts the old container, with its image and its flow.
+`integration-testing/README.adoc` explains when to use which script.
+
 [[_bld_104]]
-=== BLD-104 — The test certificate expires on 5 March 2027, and the required end-to-end check then fails for every code change
+=== BLD-104 — The test certificate expires on 5 March 2027, and the required end-to-end check then fails for every code change (fixed)
 
 * Severity: MAJOR | Category: build, CI | Evidence: executed (end date, behavior of Node and Java), source (effect on the checks)
 * Location: `docker/certificates/localhost.crt`, `e-2-e-playwright/pom.xml:157`, `e-2-e-playwright/utils/keycloak-token-service.js:41`, `docker/maintenance/generate-certificates.sh:26`
+* State: fixed on 28 December 2026, see the note *Since the review*
 
 The certificate is valid until 5 March 2027, 08:22 GMT.
 The end-to-end tests fetch Keycloak tokens with `fetch` in Node and trust the certificate through `NODE_EXTRA_CA_CERTS`.
@@ -115,6 +129,14 @@ The date is written nowhere; `integration-testing/README.adoc:309` only says "1-
 *Recommendation:* renew the certificate now with a long validity, or generate it at the start of each lane.
 Add a check that fails with a clear message some weeks before the end date.
 Two other findings get in the way of a renewal: the script stops half-way on macOS (BLD-108), and the image keeps the old truststore (BLD-103).
+
+*Since the review:* there is a new certificate, valid until 1 April 2029 (#767).
+These are 825 days; macOS refuses a certificate that is valid for one day more (executed).
+
+The scripts that start the containers check the certificate first, on a developer machine as well as in the two test lanes of the CI.
+From 30 days before the end date on, they stop, name the date and say which script makes a new certificate (executed).
+
+A Keycloak that still runs with an old certificate is replaced at the next start.
 
 [[_bld_105]]
 === BLD-105 — The test environment offers its administration ports to the whole network, with passwords published in this repository
@@ -190,10 +212,11 @@ The function `is_container_healthy` (`docker/check-status.sh:162-170`) is meant 
 The documented variables `NIFI_URL` and `KEYCLOAK_URL` do nothing, because the script overwrites them before it reads them (`docker/check-status.sh:24-25`, `:85-86`).
 
 [[_bld_108]]
-=== BLD-108 — The certificate script deletes the existing certificates and then stops half-way on macOS
+=== BLD-108 — The certificate script deletes the existing certificates and then stops half-way on macOS (fixed)
 
 * Severity: MINOR | Category: correctness, platform differences | Evidence: executed (the failing command)
 * Location: `docker/maintenance/generate-certificates.sh:7`, `:28-48`, `:100-102`, `docker/maintenance/verify-certificates.sh:16-50`
+* State: fixed on 28 December 2026, see the note *Since the review*
 
 Lines 100 to 102 use `sed -i "s/.../" file`.
 The `sed` of macOS takes the next argument as a backup suffix, fails and leaves the file unchanged.
@@ -204,6 +227,14 @@ With `set -e` the script ends there, after it has deleted `localhost.crt` and `l
 
 *Recommendation:* remove the three `sed` lines, because `nifi.properties` already contains these values.
 Write the new files to a temporary directory and move them at the end.
+
+*Since the review:* the script does both, and it checks the new files before it moves them (#767).
+It runs on macOS, with the `openssl` of the system as well as with the one of Homebrew (executed).
+
+`verify-certificates.sh` now looks at the files instead of the logs.
+It fails if one is missing or damaged, if they do not belong together, or if the certificate ends within 30 days.
+
+`CertificateScriptsIT` runs both scripts with every run of the Java integration tests, also with a step that fails and with files of two different certificates.
 
 [[_bld_109]]
 === BLD-109 — When an end-to-end test fails, the container logs that CI wants to publish do not exist
@@ -465,10 +496,11 @@ Token requests run in Node, where the browser option for ignoring certificate er
 *Recommendation:* set the variable in one place for all scripts.
 
 [[_bld_125]]
-=== BLD-125 — The build and deployment documents contradict each other and the scripts
+=== BLD-125 — The build and deployment documents contradict each other and the scripts (partly fixed)
 
 * Severity: MINOR | Category: documentation | Evidence: source
 * Location: listed below
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 * `doc/guides/BuildingGuide.adoc:10-14` lists no Node.js, but the end-to-end module runs `npx` from the search path (`e-2-e-playwright/pom.xml:143`).
 * `doc/guides/BuildingGuide.adoc:51` and `.claude/skills/deploy/SKILL.md:87` ask to stop running containers first; `:72` and `:147` say this is not needed, which is right.
@@ -482,12 +514,16 @@ Token requests run in Node, where the browser option for ignoring certificate er
 
 *Recommendation:* keep one description of the container workflow in `integration-testing/README.adoc` and refer to it from the others.
 
+*Since the review:* the sixth point is done (#767).
+The comment with the second NiFi service is gone, and so is the check that never ran; BLD-104 describes the new one.
+
 == Observations
 
 [[_bld_126]]
-=== BLD-126 — Several files, copies and settings are not used by anything
+=== BLD-126 — Several files, copies and settings are not used by anything (partly fixed)
 
 * Severity: INFO | Category: dead code, duplication | Evidence: source
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 * `docker/nifi/conf/nifi.properties.backup` is an older copy that is packed into the image. It contains the same test-only encryption key as `nifi.properties`, but without the label "LOCAL TEST ONLY".
 * `docker/maintenance/certificates/` is an identical copy of `docker/certificates/`, and `docker/keycloak/certificates/` holds copies of its certificate and its private key. Nothing reads either directory. `generate-certificates.sh` renews the copy in `keycloak/`, but not the one in `maintenance/`, which would then differ.
@@ -496,6 +532,10 @@ Token requests run in Node, where the browser option for ignoring certificate er
 * `nifi-cuioss-ui/test-results/.last-run.json` is a committed test result with the status "failed".
 * `pom.xml:82` (`javaVersion`) and `:102` (`jacoco.maven.plugin.version`) have no effect, because NiFi's parent project sets the Java release and the JaCoCo version itself.
 * `pom.xml:326-331` manages the version of `nifi-custom-ui-utils`, which no module uses any more.
+
+*Since the review:* the second point is done (#767).
+The files of the certificate now exist only once, in `docker/certificates/`.
+The NiFi image takes its keystore and truststore from there, so the copies in `docker/nifi/conf/` are gone as well.
 
 [[_bld_127]]
 === BLD-127 — Small gaps in the protection of the build's own supply chain
@@ -594,3 +634,4 @@ The security review that followed looked at the same files once more.
 It confirmed BLD-105, BLD-106, BLD-114, BLD-123, BLD-126 and BLD-128, found the judgement "in good order" in the verdict too positive, and moved the point on the publishing keys from BLD-127 to a finding of its own.
 
 Everything that needs a running container was not checked: the behavior of the old volume (BLD-103), a start with an expired certificate (BLD-104), the collision in BLD-112 and the times in BLD-120.
+The first point was tried on 28 December, together with the repair.

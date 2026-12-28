@@ -42,38 +42,6 @@ services:
     networks:
       - nifi-keycloak-network
 
-  # Uncomment below for HTTPS NiFi (comment out the HTTP nifi service above)
-  # nifi-https:
-  #   build:
-  #     context: .
-  #     dockerfile: Dockerfile
-  #   ports:
-  #     - "9095:9095"
-  #   environment:
-  #     - NIFI_WEB_HTTP_PORT=
-  #     - NIFI_WEB_HTTP_HOST=
-  #     - NIFI_WEB_HTTPS_PORT=9095
-  #     - NIFI_WEB_HTTPS_HOST=0.0.0.0
-  #     - NIFI_REMOTE_INPUT_SECURE=true
-  #     - NIFI_REMOTE_INPUT_HTTP_ENABLED=false
-  #     - NIFI_CLUSTER_PROTOCOL_IS_SECURE=true
-  #     - NIFI_HOME=/opt/nifi/nifi-current
-  #     - NIFI_LOG_DIR=/opt/nifi/nifi-current/logs
-  #     - NIFI_BOOTSTRAP_CONF=/opt/nifi/nifi-current/conf/bootstrap.conf
-  #     - NIFI_CONF_DIR=/opt/nifi/nifi-current/conf
-  #   volumes:
-  #     - ../../../../target/nifi-deploy:/opt/nifi/nifi-current/nar_extensions
-  #     - ./nifi/conf:/opt/nifi/nifi-current/conf
-  #     - ./certificates:/opt/nifi/nifi-current/conf/certs
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "curl -k -f https://localhost:9095/nifi/ || exit 1"]
-  #     interval: 30s
-  #     timeout: 10s
-  #     retries: 5
-  #     start_period: 60s
-  #   networks:
-  #     - nifi-keycloak-network
-
   keycloak:
     image: quay.io/keycloak/keycloak:26.2.5
     command:

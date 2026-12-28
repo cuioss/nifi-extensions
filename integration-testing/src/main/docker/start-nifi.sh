@@ -17,9 +17,16 @@ if ! "${SCRIPT_DIR}/start-keycloak.sh"; then
     exit 1
 fi
 
-# Now start NiFi
+# Now start NiFi, always in a new container.
+# The NiFi version, the flow, the settings in nifi/conf and the certificate are part of the
+# image, so the image is built first. What has not changed comes from Docker's cache.
+# The old container is removed together with its volumes. Otherwise Compose gives them to
+# the new container, which then still has the old flow and the old settings.
 echo ""
-echo "Starting NiFi container..."
+echo "Building the NiFi image..."
+docker compose build nifi
+echo "Starting a new NiFi container with the flow and the settings of this checkout..."
+docker compose rm --stop --force --volumes nifi
 docker compose up -d nifi
 
 echo "NiFi will be available at: https://localhost:9095/nifi"

@@ -50,6 +50,7 @@ if ! start_code=$(nifi_start_all_processors "$NIFI_TOKEN"); then
     exit 1
 fi
 echo "Flow processors started (HTTP $start_code)"
+echo "The running NiFi has version $(nifi_running_version "$NIFI_TOKEN")"
 
 # Verify the flow pipeline actually came up on port 7777 (HandleHttpRequest).
 # Starting the processors is necessary but not sufficient; the redeploy path

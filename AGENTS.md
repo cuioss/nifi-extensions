@@ -34,7 +34,7 @@ Deployment requires **two** NARs: `nifi-cuioss-nar` and `nifi-cuioss-api-nar`.
 Use `/deploy` skill for full runbook. Quick reference:
 
 - **First start:** `./integration-testing/src/main/docker/run-and-deploy.sh`
-- **Redeploy after code changes:** `./integration-testing/src/main/docker/redeploy-nifi.sh`
+- **Redeploy after code changes:** `./integration-testing/src/main/docker/redeploy-nifi.sh` — keeps the NiFi image; after changes to the `Dockerfile`, `nifi/conf/` (settings, flow) or the certificate use the first-start script
 - **Stop containers:** `cd integration-testing/src/main/docker && docker compose down -v`
 - **Run E2E tests (containers running):** `cd e-2-e-playwright && npm run playwright:test`
 

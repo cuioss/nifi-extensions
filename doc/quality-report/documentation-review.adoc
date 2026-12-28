@@ -548,10 +548,11 @@ They come from `test-credentials.env`, and the seven environment variables that 
 *Recommendation:* reduce the guides to one page and take the examples from existing tests.
 
 [[_doc_123]]
-=== DOC-123 — The build and deployment documents describe commands and rules that do not hold
+=== DOC-123 — The build and deployment documents describe commands and rules that do not hold (partly fixed)
 
 * Severity: MINOR | Category: correctness, consistency | Evidence: source
 * Location: see the table
+* State: partly fixed on 28 December 2026, see the note *Since the review*
 
 The larger problems are in xref:build-ci-container-review.adoc[BLD-101, BLD-103, BLD-104, BLD-119 and BLD-125].
 In addition:
@@ -573,6 +574,9 @@ In addition:
 |===
 
 *Recommendation:* one page for contributors with plain Maven and npm commands, and a separate section for the tooling of the maintainers.
+
+*Since the review:* the lines on the flow (`flow-pipeline.adoc:156-165`) and on the certificate (`integration-testing/README.adoc:309`) are done (#767).
+The first page names the script that builds the image, and the second one says how to see the end date.
 
 [[_doc_124]]
 === DOC-124 — Both decision records are "proposed", not linked, and contradict the code

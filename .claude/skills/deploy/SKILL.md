@@ -39,7 +39,8 @@ Parse the argument to determine which workflow to execute. Default (no args) = s
 ```bash
 ./integration-testing/src/main/docker/run-and-deploy.sh
 ```
-Builds NAR, copies to `target/nifi-deploy/`, starts Keycloak + NiFi.
+Builds NAR, copies to `target/nifi-deploy/`, starts Keycloak, builds the NiFi image and starts NiFi in a **new** container.
+An existing NiFi container is replaced: flow changes made in the NiFi UI are lost.
 NiFi takes ~60-80s to become healthy. URLs after start:
 - NiFi: https://localhost:9095/nifi (testUser / drowssap)
 - Keycloak: https://localhost:9085 (admin / admin)
@@ -51,6 +52,7 @@ NiFi takes ~60-80s to become healthy. URLs after start:
 ./integration-testing/src/main/docker/redeploy-nifi.sh
 ```
 Rebuilds NAR, copies to deploy dir, runs `docker compose restart nifi`.
+Keeps the image. After changes to the `Dockerfile`, `nifi/conf/` (settings, flow) or the certificate use `/deploy start`.
 Wait ~60-80s for NiFi to become healthy.
 Verify: `./integration-testing/src/main/docker/check-status.sh`
 
@@ -93,6 +95,10 @@ Check for common issues in order:
 3. Port conflicts: `lsof -i :7777 -i :9095 -i :9443 2>/dev/null`
 4. NiFi logs: `docker logs docker-nifi-1 --tail 50`
 5. NAR loaded: `docker logs docker-nifi-1 2>&1 | grep -i cuioss`
+
+**`The TLS certificate of the test environment cannot be used`** — the start scripts and the Maven
+lanes stop when the test certificate ends within 30 days. Renewal: section "Renewing the Certificate"
+in `integration-testing/README.adoc`.
 
 **Always confirm NiFi actually STARTED — do not trust the deploy script's exit alone.**
 The deploy script (or a backgrounded deploy job) can report "started" / exit while NiFi
