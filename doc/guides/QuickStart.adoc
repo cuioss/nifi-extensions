@@ -168,7 +168,7 @@ The **Endpoint Tester** tab in the custom UI lets you send test requests directl
 image::ui-gateway-endpoint-tester.png[Gateway Endpoint Tester]
 
 . Select a route and HTTP method from the dropdowns.
-. Paste an authorization token (or leave empty to test unauthenticated access). Alternatively, expand the **Fetch Token** section to acquire a token from a configured issuer's token endpoint.
+. Paste an authorization token (or leave empty to test unauthenticated access). Alternatively, expand the **Fetch Token** section to acquire a token from a configured issuer's token endpoint. Its scheme, host and port have to be those of the issuer.
 . Click **Send Request** to see the response status, headers, and body.
 
 image::ui-gateway-endpoint-tester-response.png[Gateway Endpoint Tester with Response]

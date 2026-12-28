@@ -20,7 +20,14 @@ import de.cuioss.http.security.database.ApacheCVEAttackDatabase;
 import de.cuioss.http.security.database.AttackTestCase;
 import de.cuioss.http.security.database.ModSecurityCRSAttackDatabase;
 import de.cuioss.http.security.database.OWASPTop10AttackDatabase;
+import de.cuioss.nifi.ui.servlets.GatewayProxyServlet.Origin;
 import de.cuioss.nifi.ui.util.ComponentConfigReader;
+import de.cuioss.test.generator.Generators;
+import de.cuioss.test.generator.TypedGenerator;
+import de.cuioss.test.generator.junit.EnableGeneratorController;
+import de.cuioss.test.generator.junit.parameterized.TypeGeneratorSource;
+import de.cuioss.test.juli.LogAsserts;
+import de.cuioss.test.juli.TestLogLevel;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
 import io.restassured.response.ValidatableResponse;
 import jakarta.json.Json;
@@ -34,6 +41,7 @@ import org.eclipse.jetty.ee11.servlet.ServletHolder;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ArgumentsSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -60,6 +68,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * of path validation, SSRF protection, and response formatting.
  */
 @EnableTestLogger
+@EnableGeneratorController
 @DisplayName("GatewayProxyServlet tests")
 class GatewayProxyServletTest {
 
@@ -75,6 +84,7 @@ class GatewayProxyServletTest {
     // the routing deterministic and the assertions readable; the specific digits carry no
     // behavioral meaning.
     private static final String PROCESSOR_ID = "d290f1ee-6c54-4b01-90e6-d701748f0851";
+    private static final String GATEWAY_CLASS = "de.cuioss.nifi.rest.RestApiGatewayProcessor";
 
     /** Configurable GET response — reset before each test. */
     private static final AtomicReference<String> gatewayGetResponse =
@@ -123,8 +133,11 @@ class GatewayProxyServletTest {
     private static final AtomicReference<RuntimeException> configResolveException =
             new AtomicReference<>(null);
 
-    /** Address of the last test request that was sent to the gateway — reset before each test. */
-    private static final AtomicReference<String> sentTestRequest = new AtomicReference<>();
+    /** Address of the last request that the servlet sent to any server — reset before each test. */
+    private static final AtomicReference<String> sentRequest = new AtomicReference<>();
+
+    /** Class of the component that has the processor ID — reset before each test. */
+    private static final AtomicReference<String> componentClass = new AtomicReference<>(GATEWAY_CLASS);
 
     /** Configurable processor properties — reset before each test. */
     private static final AtomicReference<Map<String, String>> processorProperties =
@@ -181,14 +194,6 @@ class GatewayProxyServletTest {
             ctx.setAttribute("nifi-web-configuration-context", dummyContext);
             ctx.addServlet(new ServletHolder(new GatewayProxyServlet() {
                 @Override
-                protected Map<String, String> resolveProcessorProperties(
-                        String processorId, HttpServletRequest req) throws IOException {
-                    throwConfiguredResolveException();
-                    if (gatewayFailing.get()) throw new IOException("Connection refused");
-                    return processorProperties.get();
-                }
-
-                @Override
                 protected ComponentConfigReader.ComponentConfig resolveComponentConfig(
                         String processorId, HttpServletRequest req) throws IOException {
                     throwConfiguredResolveException();
@@ -199,7 +204,7 @@ class GatewayProxyServletTest {
                     }
                     return new ComponentConfigReader.ComponentConfig(
                             ComponentConfigReader.ComponentType.PROCESSOR,
-                            "de.cuioss.nifi.processors.gateway.RestApiGatewayProcessor",
+                            componentClass.get(),
                             processorProperties.get());
                 }
 
@@ -211,6 +216,7 @@ class GatewayProxyServletTest {
                     if (gatewayFailing.get() || gatewayExecuteFailing.get()) {
                         throw new IOException("Connection refused");
                     }
+                    sentRequest.set(url);
                     return new GatewayGetResponse(gatewayGetStatusCode.get(), gatewayGetResponse.get());
                 }
 
@@ -221,7 +227,7 @@ class GatewayProxyServletTest {
                     if (gatewayFailing.get() || gatewayExecuteFailing.get()) {
                         throw new IOException("Connection refused");
                     }
-                    sentTestRequest.set(url);
+                    sentRequest.set(url);
                     return new GatewayResponse(200, "{\"result\":\"ok\"}",
                             Map.of("Content-Type", "application/json"));
                 }
@@ -232,6 +238,7 @@ class GatewayProxyServletTest {
                     if (gatewayFailing.get() || gatewayExecuteFailing.get()) {
                         throw new IOException("Connection refused");
                     }
+                    sentRequest.set(url);
                     return new IdpResponse(idpResponseStatus.get(), idpResponseBody.get());
                 }
 
@@ -271,7 +278,8 @@ class GatewayProxyServletTest {
         configResolveException.set(null);
         componentConfigReads.set(0);
         denyAuthorizationReadOrdinal.set(0);
-        sentTestRequest.set(null);
+        sentRequest.set(null);
+        componentClass.set(GATEWAY_CLASS);
         processorProperties.set(createDefaultProperties());
         idpResponseBody.set("{\"access_token\":\"test-token\",\"expires_in\":300}");
         idpResponseStatus.set(200);
@@ -430,7 +438,7 @@ class GatewayProxyServletTest {
                     .then()
                     .statusCode(200)
                     .contentType(containsString("application/json"))
-                    .body("component", equalTo("de.cuioss.nifi.processors.gateway.RestApiGatewayProcessor"))
+                    .body("component", equalTo(GATEWAY_CLASS))
                     .body("port", equalTo(9443))
                     .body("maxRequestBodySize", equalTo(1048576))
                     .body("queueSize", equalTo(50))
@@ -964,7 +972,7 @@ class GatewayProxyServletTest {
                     .statusCode(400)
                     .body("error", containsString("Matrix parameter"));
 
-            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+            assertNull(sentRequest.get(), "The gateway should not get the request");
         }
 
         @Test
@@ -974,7 +982,7 @@ class GatewayProxyServletTest {
 
             sendTestRequest("/api/cars;color=red").statusCode(200);
 
-            assertEquals("http://localhost:9443/api/cars;color=red", sentTestRequest.get());
+            assertEquals("http://localhost:9443/api/cars;color=red", sentRequest.get());
         }
 
         @Test
@@ -984,7 +992,7 @@ class GatewayProxyServletTest {
 
             sendTestRequest("/api/cars;color=red").statusCode(400);
 
-            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+            assertNull(sentRequest.get(), "The gateway should not get the request");
         }
 
         @ParameterizedTest
@@ -995,7 +1003,7 @@ class GatewayProxyServletTest {
 
             sendTestRequest(path).statusCode(400);
 
-            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+            assertNull(sentRequest.get(), "The gateway should not get the request");
         }
 
         @ParameterizedTest
@@ -1010,7 +1018,7 @@ class GatewayProxyServletTest {
                     .statusCode(400)
                     .body("error", equalTo("The path must start with '/'"));
 
-            assertNull(sentTestRequest.get(), "No request should be sent");
+            assertNull(sentRequest.get(), "No request should be sent");
         }
 
         @Test
@@ -1020,7 +1028,7 @@ class GatewayProxyServletTest {
 
             sendTestRequest("/api/cars?color=red").statusCode(400);
 
-            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+            assertNull(sentRequest.get(), "The gateway should not get the request");
         }
 
         @Test
@@ -1056,6 +1064,90 @@ class GatewayProxyServletTest {
                     .then()
                     .statusCode(400)
                     .body("error", containsString("Matrix parameter"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Components that are not a gateway
+    // -----------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("Components that are not a gateway")
+    class OtherComponents {
+
+        private static final String UPDATE_ATTRIBUTE = "org.apache.nifi.processors.attributes.UpdateAttribute";
+
+        private void assertRefused(ValidatableResponse response) {
+            response.statusCode(400)
+                    .contentType(containsString("application/json"))
+                    .body("error", equalTo("Component %s is not a RestApiGatewayProcessor".formatted(PROCESSOR_ID)));
+
+            assertNull(sentRequest.get(), "No request should be sent");
+            LogAsserts.assertSingleLogMessagePresentContaining(TestLogLevel.WARN, componentClass.get());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                UPDATE_ATTRIBUTE,
+                "de.cuioss.nifi.processors.auth.MultiIssuerJWTTokenAuthenticator",
+                "de.cuioss.nifi.jwt.config.StandardJwtIssuerConfigService",
+                "com.example.RestApiGatewayProcessor"})
+        @DisplayName("Should send no test request to the port of another component")
+        void shouldRefuseTestRequest(String otherClass) {
+            componentClass.set(otherClass);
+
+            assertRefused(handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("""
+                            {"path":"/api/users","method":"GET","headers":{}}""")
+                    .when()
+                    .post("/gateway/test")
+                    .then());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"/config", "/metrics", "/health"})
+        @DisplayName("Should read nothing from another component")
+        void shouldRefuseManagementRequest(String path) {
+            componentClass.set(UPDATE_ATTRIBUTE);
+
+            assertRefused(handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .when()
+                    .get("/gateway" + path)
+                    .then());
+        }
+
+        @Test
+        @DisplayName("Should send no token request for the issuers of another component")
+        void shouldRefuseTokenRequest() {
+            componentClass.set(UPDATE_ATTRIBUTE);
+
+            assertRefused(handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("""
+                            {"tokenEndpointUrl":"https://keycloak:8443/realms/master/protocol/openid-connect/token",\
+                            "grantType":"client_credentials","clientId":"c","clientSecret":"s"}""")
+                    .when()
+                    .post("/gateway/token-fetch")
+                    .then());
+        }
+
+        @Test
+        @DisplayName("Should discover no token endpoint for the issuers of another component")
+        void shouldRefuseDiscovery() {
+            componentClass.set(UPDATE_ATTRIBUTE);
+
+            assertRefused(handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("""
+                            {"issuerUrl":"https://keycloak:8443/realms/master"}""")
+                    .when()
+                    .post("/gateway/discover-token-endpoint")
+                    .then());
         }
     }
 
@@ -1104,6 +1196,9 @@ class GatewayProxyServletTest {
     @DisplayName("POST /token-fetch endpoint")
     class TokenFetchEndpoint {
 
+        private static final String TOKEN_ENDPOINT_REFUSED =
+                "The token endpoint must have the scheme, host and port of a configured issuer";
+
         @Test
         @DisplayName("Should fetch token with valid password grant")
         void shouldFetchTokenWithPasswordGrant() {
@@ -1122,6 +1217,8 @@ class GatewayProxyServletTest {
                     .body("access_token", equalTo("test-token"))
                     .body("expires_in", equalTo(300))
                     .body("idpStatus", equalTo(200));
+
+            assertEquals("https://keycloak:8443/realms/master/protocol/openid-connect/token", sentRequest.get());
         }
 
         @Test
@@ -1203,20 +1300,32 @@ class GatewayProxyServletTest {
                     .body("error", containsString("Missing required field for password grant: username"));
         }
 
-        @Test
-        @DisplayName("Should block SSRF for disallowed host")
-        void shouldBlockSsrfForDisallowedHost() {
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "http://evil.com/token",
+                "https://evil.com:8443/realms/master/protocol/openid-connect/token",
+                "http://keycloak:8443/realms/master/protocol/openid-connect/token",
+                "https://keycloak:9000/realms/master/protocol/openid-connect/token",
+                "https://keycloak/realms/master/protocol/openid-connect/token",
+                "https://keycloak:8443@evil.com/token"})
+        @DisplayName("Should send the secret only to the scheme, host and port of a configured issuer")
+        void shouldSendTokenRequestOnlyToConfiguredIssuer(String tokenEndpointUrl) {
+            // The configured issuer is https://keycloak:8443/realms/master
             handle.spec()
                     .header("X-Processor-Id", PROCESSOR_ID)
                     .contentType("application/json")
                     .body("""
-                            {"tokenEndpointUrl":"http://evil.com/token",\
-                            "grantType":"client_credentials","clientId":"c","clientSecret":"s"}""")
+                            {"tokenEndpointUrl":"%s",\
+                            "grantType":"client_credentials","clientId":"c","clientSecret":"s"}"""
+                            .formatted(tokenEndpointUrl))
                     .when()
                     .post("/gateway/token-fetch")
                     .then()
                     .statusCode(400)
-                    .body("error", containsString("Token endpoint host not allowed"));
+                    .body("error", equalTo(TOKEN_ENDPOINT_REFUSED));
+
+            assertNull(sentRequest.get(), "No request should be sent");
+            LogAsserts.assertSingleLogMessagePresentContaining(TestLogLevel.WARN, tokenEndpointUrl);
         }
 
         @Test
@@ -1255,7 +1364,7 @@ class GatewayProxyServletTest {
                     .post("/gateway/token-fetch")
                     .then()
                     .statusCode(400)
-                    .body("error", containsString("Token endpoint host not allowed"));
+                    .body("error", equalTo(TOKEN_ENDPOINT_REFUSED));
         }
 
         @Test
@@ -1392,7 +1501,7 @@ class GatewayProxyServletTest {
                     .post("/gateway/token-fetch")
                     .then()
                     .statusCode(400)
-                    .body("error", containsString("Token endpoint host not allowed"));
+                    .body("error", equalTo(TOKEN_ENDPOINT_REFUSED));
         }
 
         @Test
@@ -1436,6 +1545,8 @@ class GatewayProxyServletTest {
                     .statusCode(200)
                     .body("tokenEndpoint", equalTo(
                             "https://keycloak:8443/realms/master/protocol/openid-connect/token"));
+
+            assertEquals("https://keycloak:8443/realms/master/.well-known/openid-configuration", sentRequest.get());
         }
 
         @Test
@@ -1467,19 +1578,28 @@ class GatewayProxyServletTest {
                     .body("error", containsString("Missing processor ID"));
         }
 
-        @Test
-        @DisplayName("Should block SSRF for disallowed issuer host")
-        void shouldBlockSsrfForDisallowedIssuerHost() {
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "http://evil.com/realms/master",
+                "http://keycloak:8443/realms/master",
+                "https://keycloak:9000/realms/master",
+                "https://keycloak/realms/master"})
+        @DisplayName("Should ask only the scheme, host and port of a configured issuer")
+        void shouldAskOnlyConfiguredIssuer(String issuerUrl) {
+            // The configured issuer is https://keycloak:8443/realms/master
             handle.spec()
                     .header("X-Processor-Id", PROCESSOR_ID)
                     .contentType("application/json")
                     .body("""
-                            {"issuerUrl":"http://evil.com/realms/master"}""")
+                            {"issuerUrl":"%s"}""".formatted(issuerUrl))
                     .when()
                     .post("/gateway/discover-token-endpoint")
                     .then()
                     .statusCode(400)
-                    .body("error", containsString("Issuer host not allowed"));
+                    .body("error", equalTo("The issuer must have the scheme, host and port of a configured issuer"));
+
+            assertNull(sentRequest.get(), "No request should be sent");
+            LogAsserts.assertSingleLogMessagePresentContaining(TestLogLevel.WARN, issuerUrl);
         }
 
         @Test
@@ -1567,15 +1687,12 @@ class GatewayProxyServletTest {
     }
 
     // -----------------------------------------------------------------------
-    // Issuer host allowlist resolution (deny-by-default)
+    // Addresses that token requests may go to
     // -----------------------------------------------------------------------
 
     @Nested
-    @DisplayName("resolveAllowedIssuerHosts")
-    class ResolveAllowedIssuerHostsTests {
-
-        private static final String CS_REFERENCE_KEY = "rest.gateway.jwt.config.service";
-        private static final String LOOPBACK_TOKEN_URL = "http://localhost:8080/token";
+    @DisplayName("Addresses that token requests may go to")
+    class AllowedAddresses {
 
         /** The request is only an authentication carrier here; both resolve hooks are stubbed. */
         private HttpServletRequest stubRequest() {
@@ -1584,124 +1701,133 @@ class GatewayProxyServletTest {
             return request;
         }
 
-        private GatewayProxyServlet servletWith(Map<String, String> procProps,
-                Map<String, String> csProps) {
+        private Set<Origin> allowedOrigins(Map<String, String> gatewayProperties,
+                Map<String, String> issuerProperties) throws IOException {
             return new GatewayProxyServlet() {
                 @Override
-                protected Map<String, String> resolveProcessorProperties(
+                protected ComponentConfigReader.ComponentConfig resolveComponentConfig(
                         String processorId, HttpServletRequest request) {
-                    return procProps;
+                    return new ComponentConfigReader.ComponentConfig(
+                            ComponentConfigReader.ComponentType.PROCESSOR, GATEWAY_CLASS, gatewayProperties);
                 }
 
                 @Override
                 protected Map<String, String> resolveControllerServiceProperties(
                         String csId, HttpServletRequest request) {
-                    return csProps;
+                    return issuerProperties;
                 }
-            };
+            }.resolveAllowedOrigins(PROCESSOR_ID, stubRequest());
+        }
+
+        private Set<Origin> allowedOriginsOf(String issuer) throws IOException {
+            return allowedOrigins(Map.of("rest.gateway.jwt.config.service", "cs-id-1234"),
+                    Map.of("issuer.primary.issuer", issuer));
         }
 
         @Test
-        @DisplayName("Should yield an empty allowlist that rejects loopback when no issuer is configured")
-        void shouldRejectLoopbackWhenNoIssuerConfigured() throws IOException {
-            // Arrange: no controller-service reference at all
-            GatewayProxyServlet servlet = servletWith(Map.of(), Map.of());
+        @DisplayName("Should allow nothing if the gateway has no issuer service")
+        void shouldAllowNothingWithoutIssuerService() throws IOException {
+            var allowed = allowedOrigins(Map.of(), Map.of("issuer.primary.issuer", "https://keycloak:8443/realms/a"));
 
-            // Act
-            Set<String> hosts = servlet.resolveAllowedIssuerHosts(PROCESSOR_ID, stubRequest());
-
-            // Assert: deny-by-default — an empty allowlist is not allow-all
-            assertTrue(hosts.isEmpty(), "Allowlist must start empty, with no implicit loopback seed");
-            assertFalse(GatewayProxyServlet.isAllowedTokenEndpointHost(LOOPBACK_TOKEN_URL, hosts));
+            assertEquals(Set.of(), allowed);
+            assertFalse(GatewayProxyServlet.isAllowedAddress("https://keycloak:8443/token", allowed));
+            assertFalse(GatewayProxyServlet.isAllowedAddress("http://localhost:8080/token", allowed));
         }
 
         @Test
-        @DisplayName("Should allow loopback only when a configured issuer is itself a loopback URL")
-        void shouldAllowLoopbackOnlyWhenConfiguredAsIssuer() throws IOException {
-            // Arrange: the linked controller service declares a loopback issuer
-            GatewayProxyServlet servlet = servletWith(
-                    Map.of(CS_REFERENCE_KEY, "cs-id-1234"),
-                    Map.of("issuer.local.issuer", "http://127.0.0.1:8443/realms/local"));
+        @DisplayName("Should allow the addresses of all configured issuers, and no other property")
+        void shouldAllowAllConfiguredIssuers() throws IOException {
+            var allowed = allowedOrigins(Map.of("rest.gateway.jwt.config.service", "cs-id-1234"),
+                    Map.of("issuer.first.issuer", "https://first.example.com/realms/a",
+                            "issuer.second.issuer", "http://127.0.0.1:8080/realms/b",
+                            "issuer.second.jwks-url", "https://keys.example.com/certs"));
 
-            // Act
-            Set<String> hosts = servlet.resolveAllowedIssuerHosts(PROCESSOR_ID, stubRequest());
+            assertEquals(Set.of(new Origin("https", "first.example.com", 443), new Origin("http", "127.0.0.1", 8080)),
+                    allowed);
+        }
 
-            // Assert: exactly the configured host — the sibling loopback spellings stay out
-            assertEquals(Set.of("127.0.0.1"), hosts);
-            assertTrue(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "http://127.0.0.1:8443/token", hosts));
-            assertFalse(GatewayProxyServlet.isAllowedTokenEndpointHost(LOOPBACK_TOKEN_URL, hosts));
+        @ParameterizedTest
+        @TypeGeneratorSource(value = OriginGenerator.class, count = 20)
+        @DisplayName("Should allow an address only if its scheme, host and port are those of the issuer")
+        void shouldCompareSchemeHostAndPort(Origin issuer) throws IOException {
+            var allowed = allowedOriginsOf("%s://%s:%s/realms/a".formatted(issuer.scheme(), issuer.host(), issuer.port()));
+            String otherScheme = "https".equals(issuer.scheme()) ? "http" : "https";
+            int otherPort = issuer.port() % 65535 + 1;
+
+            assertTrue(GatewayProxyServlet.isAllowedAddress(
+                    "%s://%s:%s/token".formatted(issuer.scheme(), issuer.host(), issuer.port()), allowed));
+            assertFalse(GatewayProxyServlet.isAllowedAddress(
+                    "%s://%s:%s/token".formatted(otherScheme, issuer.host(), issuer.port()), allowed), "other scheme");
+            assertFalse(GatewayProxyServlet.isAllowedAddress(
+                    "%s://other.example:%s/token".formatted(issuer.scheme(), issuer.port()), allowed), "other host");
+            assertFalse(GatewayProxyServlet.isAllowedAddress(
+                    "%s://%s:%s/token".formatted(issuer.scheme(), issuer.host(), otherPort), allowed), "other port");
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+                "https://idp.example.com/realms/a, https://idp.example.com:443/token",
+                "https://idp.example.com:443/realms/a, https://idp.example.com/token",
+                "http://idp.example.com/realms/a, http://idp.example.com:80/token",
+                "https://IDP.example.com/realms/a, HTTPS://idp.EXAMPLE.com/token"})
+        @DisplayName("Should recognize the same address in another spelling")
+        void shouldRecognizeSameAddress(String issuer, String address) throws IOException {
+            assertTrue(GatewayProxyServlet.isAllowedAddress(address, allowedOriginsOf(issuer)));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "http://idp.example.com/token",
+                "http://idp.example.com:443/token",
+                "https://idp.example.com:80/token",
+                "https://idp.example.com.evil.example/token",
+                "https://idp.example.com@evil.example/token",
+                "https://evil.example/https://idp.example.com/token",
+                "ftp://idp.example.com:443/token",
+                "//idp.example.com/token",
+                "https:/token",
+                "idp.example.com",
+                "https://idp.example.com /token"})
+        @DisplayName("Should refuse what only looks like the address of the issuer")
+        void shouldRefuseSimilarAddress(String address) throws IOException {
+            assertFalse(GatewayProxyServlet.isAllowedAddress(address,
+                    allowedOriginsOf("https://idp.example.com/realms/a")));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"my-issuer", "urn:example:issuer", "ftp://idp.example.com/realms/a", "https:/realms/a"})
+        @DisplayName("Should allow nothing for an issuer whose name is not a web address")
+        void shouldSkipIssuerWithoutAddress(String issuer) throws IOException {
+            assertEquals(Set.of(), allowedOriginsOf(issuer));
         }
 
         @Test
-        @DisplayName("Should still reject loopback when only a remote issuer is configured")
-        void shouldRejectLoopbackWhenOnlyRemoteIssuerConfigured() throws IOException {
-            // Arrange: the linked controller service declares a remote issuer only
-            GatewayProxyServlet servlet = servletWith(
-                    Map.of(CS_REFERENCE_KEY, "cs-id-1234"),
-                    Map.of("issuer.primary.issuer", "https://keycloak:8443/realms/master"));
+        @DisplayName("Should report a broken issuer address and still allow the others")
+        void shouldReportBrokenIssuer() throws IOException {
+            var allowed = allowedOrigins(Map.of("rest.gateway.jwt.config.service", "cs-id-1234"),
+                    Map.of("issuer.broken.issuer", "https://idp example.com/realms/a",
+                            "issuer.good.issuer", "https://keycloak:8443/realms/b"));
 
-            // Act
-            Set<String> hosts = servlet.resolveAllowedIssuerHosts(PROCESSOR_ID, stubRequest());
-
-            // Assert
-            assertEquals(Set.of("keycloak"), hosts);
-            assertFalse(GatewayProxyServlet.isAllowedTokenEndpointHost(LOOPBACK_TOKEN_URL, hosts));
-            assertFalse(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "http://127.0.0.1:8443/token", hosts));
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Token endpoint SSRF host allowlist (pure unit tests)
-    // -----------------------------------------------------------------------
-
-    @Nested
-    @DisplayName("Token endpoint host allowlist")
-    class AllowedIssuerHosts {
-
-        @Test
-        @DisplayName("Should allow localhost variants that the allowlist explicitly contains")
-        void shouldAllowExplicitlyListedLocalhostVariants() {
-            Set<String> hosts = Set.of("localhost", "127.0.0.1", "::1");
-            assertTrue(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "http://localhost:8080/token", hosts));
-            assertTrue(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "http://127.0.0.1:8080/token", hosts));
+            assertEquals(Set.of(new Origin("https", "keycloak", 8443)), allowed);
+            LogAsserts.assertSingleLogMessagePresentContaining(TestLogLevel.WARN, "https://idp example.com/realms/a");
         }
 
-        @Test
-        @DisplayName("Should allow configured issuer hosts")
-        void shouldAllowConfiguredIssuerHosts() {
-            Set<String> hosts = Set.of("localhost", "keycloak", "idp.example.com");
-            assertTrue(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "https://keycloak:8443/realms/master/protocol/openid-connect/token", hosts));
-            assertTrue(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "https://idp.example.com/token", hosts));
-        }
+        public static final class OriginGenerator implements TypedGenerator<Origin> {
 
-        @Test
-        @DisplayName("Should reject non-configured hosts")
-        void shouldRejectNonConfiguredHosts() {
-            Set<String> hosts = Set.of("localhost", "keycloak");
-            assertFalse(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "http://evil.com/token", hosts));
-        }
+            private final TypedGenerator<String> schemes = Generators.fixedValues("http", "https");
+            private final TypedGenerator<String> hosts = Generators.fixedValues("keycloak", "idp.example.com",
+                    "localhost", "127.0.0.1", "[::1]", "xn--mller-kva.example");
+            private final TypedGenerator<Integer> ports = Generators.integers(1, 65535);
 
-        @Test
-        @DisplayName("Should handle malformed URLs")
-        void shouldHandleMalformedUrls() {
-            Set<String> hosts = Set.of("localhost");
-            assertFalse(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "not-a-valid-url", hosts));
-        }
+            @Override
+            public Origin next() {
+                return new Origin(schemes.next(), hosts.next(), ports.next());
+            }
 
-        @Test
-        @DisplayName("Should be case-insensitive for host matching")
-        void shouldBeCaseInsensitiveForHostMatching() {
-            Set<String> hosts = Set.of("keycloak");
-            assertTrue(GatewayProxyServlet.isAllowedTokenEndpointHost(
-                    "http://Keycloak:8080/token", hosts));
+            @Override
+            public Class<Origin> getType() {
+                return Origin.class;
+            }
         }
     }
 

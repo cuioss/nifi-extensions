@@ -785,6 +785,9 @@ The Custom UI backend provides REST endpoints shared by both processors:
 
 === Gateway Proxy Endpoints
 
+These endpoints only work for a `RestApiGateway` processor.
+The UI sends its ID in the header `X-Processor-Id`; for the ID of any other component, the answer is 400.
+
 [cols="1,1,2"]
 |===
 |UI Endpoint |Method |Description
@@ -792,7 +795,7 @@ The Custom UI backend provides REST endpoints shared by both processors:
 |`/nifi-api/processors/jwt/gateway/config` |GET |Retrieves current route configuration
 |`/nifi-api/processors/jwt/gateway/metrics` |GET |Retrieves metrics from the gateway `/metrics` endpoint (see link:metrics-api.adoc[Metrics API])
 |`/nifi-api/processors/jwt/gateway/test` |POST |Sends a test request to the gateway of the processor, and to no other host or port. The path has to start with `/` and must not contain a query
-|`/nifi-api/processors/jwt/gateway/token-fetch` |POST |Proxies an OAuth token request to the IDP
-|`/nifi-api/processors/jwt/gateway/discover-token-endpoint` |POST |Fetches OIDC discovery for the token endpoint
+|`/nifi-api/processors/jwt/gateway/token-fetch` |POST |Requests an OAuth token from the identity provider and returns it. The scheme, host and port of the address have to be those of a configured issuer
+|`/nifi-api/processors/jwt/gateway/discover-token-endpoint` |POST |Reads the address of the token endpoint from the OIDC discovery document of an issuer. The same rule applies to the address of the issuer
 |`/nifi-api/processors/jwt/gateway/health` |GET |Proxies to gateway `/health` endpoint
 |===

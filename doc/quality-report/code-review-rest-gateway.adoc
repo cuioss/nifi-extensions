@@ -19,7 +19,7 @@ These areas need work:
 * Several mistakes in the route settings weaken the protection without any message (GW-103, GW-104).
 * Local requests pass without a token and without the required roles, also when they come through a proxy on the same host (GW-105, GW-106).
 * Clients can write their own text into the log (<<_gw_135,GW-135>>).
-* The JSON Schema check can be bypassed (GW-102), and ordinary query values are refused or changed (<<_gw_129,GW-129>>).
+* The JSON Schema check can be bypassed (GW-102).
 * A few requests are enough to keep the server busy or to stop it: with special JSON bodies (GW-108, GW-109), with slow connections (<<_gw_130,GW-130>>), or by filling the connection of one route (<<_gw_134,GW-134>>).
 
 == Major findings

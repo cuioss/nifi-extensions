@@ -267,6 +267,12 @@ public final class UILogMessages {
                 .identifier(135)
                 .template("Gateway not reachable for processor %s — embedded server is down (processor stopped?)")
                 .build();
+
+        public static final LogRecord COMPONENT_IS_NO_GATEWAY = LogRecordModel.builder()
+                .prefix(PREFIX)
+                .identifier(136)
+                .template("Gateway request refused, component %s is not a gateway but %s")
+                .build();
     }
 
     public static final class ERROR {

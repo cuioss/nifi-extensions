@@ -4,7 +4,7 @@
 
 Scope: `nifi-cuioss-ui`, that is the servlets under `src/main/java` and the browser part under `src/main/webapp`, reviewed at commit `35bcb05`.
 How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
-The notes *Since the review* in <<_ui_119,UI-119>> and <<_ui_121,UI-121>> show the state of 28 December 2026.
+Notes *Since the review* show the state of 28 December 2026.
 
 Short names used below:
 
@@ -38,7 +38,7 @@ The findings to look at first are:
 * UI-102 and UI-103: a save takes the gateway down
 * UI-104 and UI-128: an open route looks protected, and a removed issuer can stay trusted
 * UI-108, UI-127 and UI-148: access rules are overwritten without a warning
-* UI-116, UI-119 and <<_ui_147,UI-147>>: a user with few rights can send requests that the gateway takes for local ones, and can reach other services through the NiFi server
+* UI-116 and <<_ui_147,UI-147>>: a user with few rights can send requests that the gateway takes for local ones, and can reach other servers through NiFi
 
 == Major findings
 
@@ -361,11 +361,11 @@ Refuse components that are not a gateway.
 Describe that `local-only` includes the users of the NiFi UI.
 
 [[_ui_119]]
-=== UI-119 — The target checks of the tester can be bypassed, so other services on the NiFi host can be reached (partly fixed)
+=== UI-119 — The target checks of the tester can be bypassed, so other services on the NiFi host can be reached (fixed)
 
 * Severity: MAJOR | Category: security (server-side request forgery) | Evidence: executed (another local service, token request), source (management server)
 * Location: GPS `:344-367`, `:799-801`, `:864-873`, `:1150-1162`
-* State: partly fixed on 28 December 2026, see the note *Since the review*
+* State: fixed on 28 December 2026, see the note *Since the review*
 
 The servlet joins the address of a test request from the host, the port and the path of the user.
 It does not check that the path starts with a slash, and the check that follows looks only at the host.
@@ -384,13 +384,18 @@ If the gateway uses TLS, only services with a certificate that the JVM trusts ca
 *Recommendation:* require a leading slash, build the address from its parts instead of joining text, and compare scheme, host and port before the request is sent.
 Check the type of the component as well: the port comes from a property that a component of any type can have (executed).
 
-*Since the review:* a test request only goes to the gateway of the selected processor.
-The servlet compares the host and the port of the complete address with those of the gateway, and answers a path that changes one of them with 400 (executed).
+*Since the review:* the servlet only sends requests to servers that belong to the selected gateway.
+All of this was executed:
 
-Still open:
+* A test request only goes to the host and port of the gateway (#764). A path that changes one of them is answered with 400.
+* A token request and the search for the token endpoint only go to the scheme, host and port of a configured issuer (#766).
+* A component that is not a gateway is refused (#766).
 
-* For token requests, only the host is compared, not the scheme and the port.
-* The type of the component is not checked. So a user who may give any component a property with the name of the gateway's port can still choose the port.
+The tester now shows why a request was refused.
+Before, it only said "HTTP 400: Bad Request".
+
+Whoever may change a gateway can still choose its port, and whoever may change its issuer service can choose the issuers.
+That is what these rights are for.
 
 [[_ui_127]]
 === UI-127 — The UI does not notice changes by other users and silently restores old access rules
@@ -531,14 +536,18 @@ To find out which identity providers are allowed, the servlet calls NiFi's REST 
 A secured NiFi usually listens on one host name and uses its own truststore, which the JVM does not know.
 The Javadoc says that the JVM is configured accordingly, but this is true only for the test environment of this project.
 
-*Consequence:* the call fails, the list stays empty, and the user reads "Token endpoint host not allowed".
-The log speaks of a blocked SSRF attack.
+*Consequence:* the call fails, the list stays empty, and the servlet answers "Token endpoint host not allowed".
+The UI shows only "HTTP 400: Bad Request", and the log speaks of a blocked SSRF attack.
 
-The same message appears if an identity provider uses another host for its tokens than for its issuer, as Google does.
+The same happens if an identity provider uses another host for its tokens than for its issuer, as Google does.
 Only the hosts of the configured issuers are allowed, and "Discover" even fills in the address that "Fetch Token" then refuses.
 
 *Recommendation:* read the service through NiFi's internal API, as the token check does (JVS `:231-247`), and report a failed lookup as such.
 Allow the token address that the discovery document of a configured issuer names.
+
+*Since the review:* the UI now shows the answer, and it names the rule: the scheme, host and port have to be those of a configured issuer (#766).
+After a failed lookup, this is still the wrong reason.
+And since the scheme and the port count as well (<<_ui_119,UI-119>>), an identity provider with another port for its tokens is refused too.
 
 [[_ui_118]]
 === UI-118 — Metrics, tester and token check do not support parameters or other listen addresses
@@ -743,6 +752,9 @@ If the discovery of the token endpoint fails, or if an older answer arrives late
 * Redirects and the status 0 are shown in green, and the explanation in an error answer is dropped.
 
 *Recommendation:* say in the tab where the requests come from, and mark routes with `local-only`.
+
+*Since the review:* the tester shows the explanation in an error answer, for example "Gateway is not running" (#766, executed).
+The other points have not changed.
 
 [[_ui_135]]
 === UI-135 — Late answers and double clicks lead to wrong states

@@ -17,7 +17,7 @@ import {
     getControllerServiceProperties,
     getComponentId
 } from './api.js';
-import { log, t } from './utils.js';
+import { extractErrorMessage, log, t } from './utils.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -279,7 +279,7 @@ const handleSendRequest = async (container) => {
         displayResponse(container, result);
     } catch (err) {
         log.error('Test request failed:', err.message);
-        showError(container, t('tester.error.request.failed', err.message));
+        showError(container, t('tester.error.request.failed', extractErrorMessage(err)));
     } finally {
         btn.disabled = false;
         btn.innerHTML = `<i class="fa fa-paper-plane"></i> ${t('tester.btn.send')}`;
@@ -489,7 +489,7 @@ const handleDiscoverTokenEndpoint = async (container) => {
         endpointInput.value = result.tokenEndpoint || '';
     } catch (err) {
         log.error('Token endpoint discovery failed:', err.message);
-        statusEl.textContent = t('tester.token.fetch.error', err.message);
+        statusEl.textContent = t('tester.token.fetch.error', extractErrorMessage(err));
         statusEl.className = 'token-fetch-status error';
     } finally {
         discoverBtn.disabled = false;
@@ -574,7 +574,7 @@ const handleFetchToken = async (container) => {
         }
     } catch (err) {
         log.error('Token fetch failed:', err.message);
-        statusEl.textContent = t('tester.token.fetch.error', err.message);
+        statusEl.textContent = t('tester.token.fetch.error', extractErrorMessage(err));
         statusEl.className = 'token-fetch-status error';
     } finally {
         fetchBtn.disabled = false;

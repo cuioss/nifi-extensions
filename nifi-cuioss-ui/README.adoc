@@ -22,7 +22,7 @@ This module has two independently tested build surfaces, both driven by the Mave
 |Stateless JWKS validation (URL, file, or inline content)
 
 |`GatewayProxyServlet`
-|Proxies config / metrics / health / test / token-fetch / discovery requests to the `RestApiGateway`, with SSRF protection
+|Returns the configuration of a `RestApiGateway`. Proxies metrics, health and test requests to this gateway, and token and discovery requests to its issuers. It sends no request to any other server
 
 |`ComponentInfoServlet`
 |Returns processor component metadata

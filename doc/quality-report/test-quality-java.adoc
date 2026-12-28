@@ -692,7 +692,7 @@ These tests check what they claim, and the production code behaves accordingly:
 * The size limit of the JWT processor counts bytes, not characters (`MultiIssuerJWTTokenAuthenticatorTest:301-316`).
 * If the queue is full, no status entry is left behind, and the refused attachment does not count towards the maximum (`AttachmentsEndpointHandlerTest:193-214`, `:369-416`).
 * The caller's permission is read again on every request to the gateway proxy, and a refused second caller gets no answer of the gateway (`GatewayProxyServletTest:579-625`).
-* Token requests go only to hosts of configured issuers (`GatewayProxyServletTest:1150-1203`; the port and protocol are not compared, see xref:code-review-ui.adoc#_ui_119[UI-119]).
+* Token requests go only to hosts of configured issuers (`GatewayProxyServletTest:1150-1203`). Since the repair of xref:code-review-ui.adoc#_ui_119[UI-119], the tests also cover the protocol and the port.
 * Only NiFi's authentication cookie is forwarded (`ComponentConfigReaderRestTest:488-541`).
 * There is no disabled test and no forbidden mocking framework.
 EasyMock is used only where the project allows it.

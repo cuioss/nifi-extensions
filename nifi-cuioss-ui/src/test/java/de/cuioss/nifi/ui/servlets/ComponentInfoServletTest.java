@@ -58,7 +58,7 @@ class ComponentInfoServletTest {
     private static final String CS_CLASS =
             "de.cuioss.nifi.jwt.config.StandardJwtIssuerConfigService";
     private static final String GATEWAY_CLASS =
-            "de.cuioss.nifi.processors.gateway.RestApiGatewayProcessor";
+            "de.cuioss.nifi.rest.RestApiGatewayProcessor";
 
     /** Configurable component config response. */
     private static final AtomicReference<ComponentConfig> componentConfig =
