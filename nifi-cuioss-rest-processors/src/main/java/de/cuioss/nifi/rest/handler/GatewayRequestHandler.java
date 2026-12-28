@@ -113,8 +113,6 @@ public class GatewayRequestHandler extends Handler.Abstract {
             "authorization", "cookie", "set-cookie", "proxy-authorization",
             "x-api-key", "api-key", "x-api-token", "x-auth-token");
 
-    /** Transport-level HTTP security event counters from cui-http. */
-    @Getter private final SecurityEventCounter httpSecurityEvents;
     /** Application-level gateway security event counters. */
     @Getter private final GatewaySecurityEvents gatewaySecurityEvents;
 
@@ -147,7 +145,7 @@ public class GatewayRequestHandler extends Handler.Abstract {
     }
 
     /**
-     * Creates a new dispatcher with the given endpoint handlers.
+     * Creates a new dispatcher with the given endpoint handlers and the strict checks of cui-http.
      * Event counters are created internally.
      *
      * @param handlers             ordered list of endpoint handlers (built-in first, then user routes)
@@ -159,19 +157,19 @@ public class GatewayRequestHandler extends Handler.Abstract {
             JwtIssuerConfigService configService,
             int globalMaxRequestSize) {
         this(handlers, configService, globalMaxRequestSize,
-                new SecurityEventCounter(), new GatewaySecurityEvents(),
-                ForwardedRequestResolver.secureDefault(), false);
+                PipelineFactory.createCommonPipelines(SecurityConfiguration.strict(), new SecurityEventCounter()),
+                new GatewaySecurityEvents(), ForwardedRequestResolver.secureDefault(), false);
     }
 
     /**
-     * Creates a new dispatcher with pre-created event counters and the configured
-     * forwarded-header resolver.
+     * Creates a new dispatcher with the configured checks and forwarded-header resolver.
      * Use this when handlers need access to the same event counter instances.
      *
      * @param handlers                     ordered list of endpoint handlers
      * @param configService                JWT issuer config service for token validation
      * @param globalMaxRequestSize         global maximum request body size in bytes
-     * @param httpSecurityEvents           pre-created transport security event counter
+     * @param securityPipelines            the checks of the path, the query values and the header values.
+     *                                     A request that breaks one of their rules is answered with 400
      * @param gatewaySecurityEvents        pre-created gateway event counter
      * @param forwardedResolver            the configured resolver for the reverse-proxy /
      *                                     forwarded-header family (secure-by-default honors nothing)
@@ -184,7 +182,7 @@ public class GatewayRequestHandler extends Handler.Abstract {
             List<EndpointHandler> handlers,
             JwtIssuerConfigService configService,
             int globalMaxRequestSize,
-            SecurityEventCounter httpSecurityEvents,
+            PipelineSet securityPipelines,
             GatewaySecurityEvents gatewaySecurityEvents,
             ForwardedRequestResolver forwardedResolver,
             boolean contextPathHonoringConfigured) {
@@ -192,16 +190,8 @@ public class GatewayRequestHandler extends Handler.Abstract {
         this.globalMaxRequestSize = globalMaxRequestSize;
         this.forwardedResolver = Objects.requireNonNull(forwardedResolver);
         this.contextPathHonoringConfigured = contextPathHonoringConfigured;
-        this.httpSecurityEvents = Objects.requireNonNull(httpSecurityEvents);
+        this.securityPipelines = Objects.requireNonNull(securityPipelines);
         this.gatewaySecurityEvents = Objects.requireNonNull(gatewaySecurityEvents);
-        // The gateway is the system's most external HTTP boundary (raw inbound
-        // requests from arbitrary clients), so it uses the strict security posture —
-        // consistent with the UI validation servlets (JwksValidationServlet,
-        // GatewayProxyServlet) which also build their pipelines with
-        // SecurityConfiguration.strict(). Hard violations are rejected with HTTP 400
-        // via the UrlSecurityException catch in validateAndSanitizeInput.
-        this.securityPipelines = PipelineFactory.createCommonPipelines(
-                SecurityConfiguration.strict(), this.httpSecurityEvents);
 
         this.handlerMap = new LinkedHashMap<>();
         this.patternRoutes = new ArrayList<>();

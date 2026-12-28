@@ -4,7 +4,7 @@
 
 Scope: the whole repository from an attacker's point of view, at commit `35bcb05`: gateway, token validation, configuration UI, build, release and test environment.
 How to read severity, evidence levels and IDs is explained in xref:README.adoc[the overview].
-Notes *Since the review* show the state of 27 December 2026.
+Notes *Since the review* show the state of 28 December 2026.
 
 This review was done after the other reports and builds on them.
 Four reviewers each took one area: requests from the network, tokens and configuration, the user interface, and the way from the source to a release.
@@ -1050,8 +1050,10 @@ The problem is that the attribute table of the same document has no warning, and
 Show the safe way, for example parameters in `PutSQL`.
 Use `{name:regex}` in the examples for path parameters; it becomes reliable once xref:code-review-rest-gateway.adoc#_gw_114[GW-114] and <<_sec_130,SEC-130>> are repaired.
 
-*Since the review:* with cui-http 3.4 (#759), a path with `;` is refused, so no semicolon reaches a path parameter any more (executed).
-The other characters still do, and a header still accepts all of them (executed).
+*Since the review:* with cui-http 3.4 (#759), a path with `;` is refused by default, so no semicolon reaches a path parameter (executed).
+If the property `rest.gateway.security-config.allow-path-parameters` is `true`, it does (executed).
+The property and the reference say so.
+The other characters still get through, and a header still accepts all of them (executed).
 
 [[_sec_110]]
 === SEC-110 — The schema check does not notice duplicate names, misspelled rules, unreadable patterns and a wrong encoding

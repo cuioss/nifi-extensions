@@ -6,7 +6,9 @@ The REST API Gateway returns error responses conforming to https://www.rfc-edito
 
 == Response Format
 
-Every error response uses content type `application/problem+json`:
+The embedded server refuses some requests before the gateway sees them, for example with 431 if the headers are too large. It answers with an HTML page, see link:configuration.adoc#request-checks[Checks of Incoming Requests].
+
+Every error response of the gateway itself uses content type `application/problem+json`:
 
 [source,json]
 ----
@@ -28,8 +30,8 @@ The `type` field links to the matching anchored section of this documentation pa
 
 |400
 |anchor:bad-request[]Bad Request
-|Input sanitization failed: malformed path, query parameters, or headers detected by cui-http security pipelines
-|`Request rejected: Known attack signature detected`
+|Input sanitization failed: malformed path, query parameters, or headers detected by cui-http security pipelines. Some of the rules can be relaxed, see link:configuration.adoc#request-checks[Checks of Incoming Requests].
+|`Request rejected: Path traversal pattern detected`
 
 |401
 |anchor:unauthorized[]Unauthorized

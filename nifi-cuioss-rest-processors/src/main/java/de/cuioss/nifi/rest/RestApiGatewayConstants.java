@@ -17,6 +17,7 @@
 package de.cuioss.nifi.rest;
 
 import de.cuioss.nifi.jwt.config.JwtIssuerConfigService;
+import de.cuioss.nifi.jwt.util.RequestSecurityConfig;
 import lombok.experimental.UtilityClass;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.distributed.cache.client.DistributedMapCacheClient;
@@ -355,6 +356,60 @@ public final class RestApiGatewayConstants {
                 .required(false)
                 .allowableValues(PROXY_PRESET_STRICT, PROXY_PRESET_LENIENT, PROXY_PRESET_DEFAULTS)
                 .defaultValue(PROXY_PRESET_DEFAULTS)
+                .build();
+
+        public static final PropertyDescriptor SECURITY_ALLOW_PATH_PARAMETERS = new PropertyDescriptor.Builder()
+                .name(RequestSecurityConfig.ALLOW_PATH_PARAMETERS)
+                .displayName("Allow Path Parameters")
+                .description("Whether the path of a request may contain a ';' (or '%3B'), for example "
+                        + "'/cars;color=red'. When false, the gateway answers such a request with 400. "
+                        + "Risk of true: for the gateway, the ';' and what follows it belong to the path. So "
+                        + "'/api/admin;x=1' does not match the route '/api/admin', but it can match a placeholder "
+                        + "route such as '/api/{name}' that needs no token. Many servers remove the part from the "
+                        + "';' on. If the flow passes the path on to one of them, the request arrives there as "
+                        + "'/api/admin'. The ';' also reaches the attributes 'rest.api.pathparam.*', so a flow that "
+                        + "builds SQL or a command from them has to escape it. Secure default: false.")
+                .required(false)
+                .allowableValues("true", FALSE_VALUE)
+                .defaultValue(FALSE_VALUE)
+                .build();
+
+        public static final PropertyDescriptor SECURITY_ALLOW_LINE_BREAKS_IN_PARAMETER_VALUES = new PropertyDescriptor.Builder()
+                .name(RequestSecurityConfig.ALLOW_LINE_BREAKS_IN_PARAMETER_VALUES)
+                .displayName("Allow Line Breaks in Parameter Values")
+                .description("Whether a query value may contain a line break. When false, the gateway answers such "
+                        + "a request with 400. The gateway decodes query values twice, so even with true a line "
+                        + "break only passes if the client encodes it twice ('%250D%250A' instead of '%0D%0A'). "
+                        + "Risk of true: the FlowFile attribute contains a real line break. Whatever writes it into "
+                        + "a log, a response header or a script has to escape it. Secure default: false.")
+                .required(false)
+                .allowableValues("true", FALSE_VALUE)
+                .defaultValue(FALSE_VALUE)
+                .build();
+
+        public static final PropertyDescriptor SECURITY_ALLOW_ENCODED_LINE_BREAKS_IN_HEADERS = new PropertyDescriptor.Builder()
+                .name(RequestSecurityConfig.ALLOW_ENCODED_LINE_BREAKS_IN_HEADERS)
+                .displayName("Allow Encoded Line Breaks in Headers")
+                .description("Whether a header value may contain '%0D' or '%0A', as a Referer does if the address "
+                        + "of the page contains a form field with several lines. When false, the gateway answers "
+                        + "such a request with 400. Risk of true: the FlowFile attribute contains the encoded "
+                        + "form, and whatever decodes it gets a line break. Secure default: false.")
+                .required(false)
+                .allowableValues("true", FALSE_VALUE)
+                .defaultValue(FALSE_VALUE)
+                .build();
+
+        public static final PropertyDescriptor SECURITY_FAIL_ON_SUSPICIOUS_PATTERNS = new PropertyDescriptor.Builder()
+                .name(RequestSecurityConfig.FAIL_ON_SUSPICIOUS_PATTERNS)
+                .displayName("Fail on Suspicious Patterns")
+                .description("Whether the gateway answers with 400 if a header value starts with 'javascript:' or "
+                        + "'vbscript:', or a query value starts with 'javascript:', 'vbscript:', 'data:' or "
+                        + "'file:'. Risk of false: such a value reaches the FlowFile attributes. A web page that "
+                        + "uses it as a link runs the script, and a program that loads it as an address may read "
+                        + "a local file. Secure default: true.")
+                .required(false)
+                .allowableValues("true", FALSE_VALUE)
+                .defaultValue("true")
                 .build();
 
     }

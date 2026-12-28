@@ -16,9 +16,13 @@
  */
 package de.cuioss.nifi.rest.handler;
 
+import de.cuioss.http.security.config.SecurityConfiguration;
 import de.cuioss.http.security.database.*;
+import de.cuioss.http.security.pipeline.PipelineFactory;
+import de.cuioss.http.security.pipeline.PipelineFactory.PipelineSet;
 import de.cuioss.nifi.jwt.test.TestJwtIssuerConfigService;
 import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
+import de.cuioss.nifi.jwt.util.RequestSecurityConfig;
 import de.cuioss.nifi.rest.RestApiLogMessages;
 import de.cuioss.nifi.rest.config.RouteConfiguration;
 import de.cuioss.nifi.rest.handler.GatewaySecurityEvents.EventType;
@@ -36,6 +40,8 @@ import de.cuioss.test.juli.junit5.EnableTestLogger;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ArgumentsSource;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -115,6 +121,15 @@ class GatewayRequestHandlerTest {
         if (server != null) {
             server.close();
         }
+    }
+
+    private static PipelineSet strictPipelines() {
+        return pipelines(SecurityConfiguration.strict());
+    }
+
+    private static PipelineSet pipelines(SecurityConfiguration configuration) {
+        return PipelineFactory.createCommonPipelines(configuration,
+                new de.cuioss.http.security.monitoring.SecurityEventCounter());
     }
 
     private URI uri(String path) {
@@ -528,7 +543,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("health").path("/api/health")
                             .method("GET").build()), tinyQueue, GLOBAL_MAX_REQUEST_SIZE, null, tinyEvents),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    new de.cuioss.http.security.monitoring.SecurityEventCounter(), tinyEvents,
+                    strictPipelines(), tinyEvents,
                     ForwardedRequestResolver.secureDefault(), false);
 
             try (var tinyServer = LoopbackServer.start(tinyHandler)) {
@@ -639,29 +654,207 @@ class GatewayRequestHandlerTest {
             assertEquals(200, response.statusCode());
         }
 
-        // The gateway pipeline is built with SecurityConfiguration.strict() — the
-        // strictest external-boundary posture. The following cases assert that the
-        // strict posture rejects adversarial query-parameter values (the
-        // url-parameter pipeline) in addition to the path pipeline exercised above.
+        // Every preset of cui-http refuses these values. What only the strict preset
+        // refuses is tested in RelaxedRequestChecks.
         @ParameterizedTest(name = "Should reject malicious query parameter: {0}")
         @ValueSource(strings = {
                 "/api/health?q=../../../etc/passwd",
                 "/api/health?q=%2e%2e%2f%2e%2e%2fetc%2fpasswd",
                 "/api/health?q=value%00injection"
         })
-        @DisplayName("Should reject malicious query parameter under strict posture")
+        @DisplayName("Should reject malicious query parameter")
         void shouldRejectMaliciousQueryParameter(String pathWithQuery) throws Exception {
             assertRejected(requestBuilder(pathWithQuery).GET().build(), pathWithQuery);
         }
 
         @Test
-        @DisplayName("Should accept legitimate query parameters under strict posture")
+        @DisplayName("Should accept legitimate query parameters")
         void shouldAcceptLegitimateQueryParameter() throws Exception {
             var response = httpClient.send(
                     requestBuilder("/api/health?page=2&size=50").GET().build(),
                     HttpResponse.BodyHandlers.ofString());
 
             assertEquals(200, response.statusCode());
+        }
+    }
+
+    @Nested
+    @DisplayName("Request Checks That Can Be Relaxed")
+    class RelaxedRequestChecks {
+
+        private static final RequestSecurityConfig ALL_RELAXED = new RequestSecurityConfig(true, true, true, false);
+
+        private final LinkedBlockingQueue<HttpRequestContainer> received = new LinkedBlockingQueue<>(50);
+
+        /** A rule that can be relaxed, and a request that only this rule refuses. */
+        private enum Rule {
+
+            PATH_PARAMETER(new RequestSecurityConfig(true, false, false, true),
+                "/api/cars/a;color=red", "", "Matrix parameter detected in URL path"),
+            // Encoded twice, because the gateway decodes query values twice
+            LINE_BREAK_IN_QUERY_VALUE(new RequestSecurityConfig(false, true, false, true),
+                    "/api/cars/a?text=x%250D%250Ay", "", "Control characters detected"),
+            ENCODED_LINE_BREAK_IN_HEADER(new RequestSecurityConfig(false, false, true, true),
+                    "/api/cars/a", "https://example.com/?text=x%0D%0Ay", "Invalid character detected"),
+            SCRIPT_SCHEME_IN_HEADER(new RequestSecurityConfig(false, false, false, false),
+                    "/api/cars/a", "javascript:alert(1)", "Suspicious pattern detected"),
+            FILE_SCHEME_IN_QUERY_VALUE(new RequestSecurityConfig(false, false, false, false),
+                    "/api/cars/a?text=file:///etc/hosts", "", "Suspicious pattern detected");
+
+            private final RequestSecurityConfig relaxed;
+            private final String path;
+            private final String referer;
+            private final String reason;
+
+            Rule(RequestSecurityConfig relaxed, String path, String referer, String reason) {
+                this.relaxed = relaxed;
+                this.path = path;
+                this.referer = referer;
+                this.reason = reason;
+            }
+        }
+
+        private LoopbackServer startWith(RequestSecurityConfig checks) throws Exception {
+            var events = new GatewaySecurityEvents();
+            return LoopbackServer.start(new GatewayRequestHandler(
+                    toHandlers(List.of(
+                                    RouteConfiguration.builder().name("car").path("/api/cars/{id}").method("GET").build(),
+                                    RouteConfiguration.builder().name("list").path("/api/cars").method("GET").build(),
+                                    RouteConfiguration.builder().name("any").path("/api/{name}").method("GET").build()),
+                            received, GLOBAL_MAX_REQUEST_SIZE, null, events),
+                    mockConfigService, GLOBAL_MAX_REQUEST_SIZE, pipelines(checks.toSecurityConfiguration()), events,
+                    ForwardedRequestResolver.secureDefault(), false));
+        }
+
+        private HttpResponse<String> send(LoopbackServer target, String path, String referer) throws Exception {
+            return httpClient.send(HttpRequest.newBuilder(target.uri(path))
+                    .header("Authorization", "Bearer " + tokenHolder.getRawToken())
+                    .header("Referer", referer)
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+        }
+
+        /** Fails if the embedded server refused the request before the gateway checked it. */
+        private void assertRefusedByGateway(HttpResponse<String> response, String reason) {
+            assertEquals(400, response.statusCode());
+            assertEquals(ProblemDetail.CONTENT_TYPE, contentType(response));
+            assertTrue(response.body().contains(reason), "The answer should name the reason: " + response.body());
+        }
+
+        private String contentType(HttpResponse<String> response) {
+            return response.headers().firstValue("Content-Type").orElse("");
+        }
+
+        @ParameterizedTest
+        @EnumSource
+        @DisplayName("Should refuse the request with 400 and the reason by default")
+        void shouldRefuseByDefault(Rule rule) throws Exception {
+            assertRefusedByGateway(send(server, rule.path, rule.referer), rule.reason);
+        }
+
+        @ParameterizedTest
+        @EnumSource
+        @DisplayName("Should let pass only the requests that the relaxed rule is about")
+        void shouldLetPassOnlyWhatTheRelaxedRuleIsAbout(Rule relaxed) throws Exception {
+            try (var gateway = startWith(relaxed.relaxed)) {
+                for (Rule rule : Rule.values()) {
+                    int expected = rule.relaxed.equals(relaxed.relaxed) ? 200 : 400;
+                    assertEquals(expected, send(gateway, rule.path, rule.referer).statusCode(), rule.name());
+                }
+            }
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+                "/api/cars/a%3Bcolor=red, -, Matrix parameter detected in URL path",
+                "/api/cars/a?text=x%250Ay, -, Control characters detected",
+                "/api/cars/a, https://example.com/?text=x%0ay, Invalid character detected",
+                "/api/cars/a, vbscript:x, Suspicious pattern detected",
+                "/api/cars/a?text=JavaScript:x, -, Suspicious pattern detected",
+                "/api/cars/a?text=vbscript:x, -, Suspicious pattern detected",
+                "/api/cars/a?text=data:x, -, Suspicious pattern detected"
+        })
+        @DisplayName("Should treat the other forms that the documentation names in the same way")
+        void shouldTreatOtherFormsAlike(String path, String referer, String reason) throws Exception {
+            assertRefusedByGateway(send(server, path, referer), reason);
+            try (var gateway = startWith(ALL_RELAXED)) {
+                assertEquals(200, send(gateway, path, referer).statusCode());
+            }
+        }
+
+        @Test
+        @DisplayName("Should hand over the values as the documentation describes it")
+        void shouldHandOverTheValues() throws Exception {
+            try (var gateway = startWith(ALL_RELAXED)) {
+                for (Rule rule : Rule.values()) {
+                    assertEquals(200, send(gateway, rule.path, rule.referer).statusCode(), rule.name());
+                }
+            }
+
+            assertEquals("a;color=red", received.remove().pathParameters().get("id"));
+            assertEquals("x\r\ny", received.remove().queryParameters().get("text"));
+            assertEquals("https://example.com/?text=x%0D%0Ay", received.remove().headers().get("Referer"));
+            assertEquals("javascript:alert(1)", received.remove().headers().get("Referer"));
+            assertEquals("file:///etc/hosts", received.remove().queryParameters().get("text"));
+        }
+
+        @Test
+        @DisplayName("Should take a path parameter as part of the path when it looks for a route")
+        void shouldTakePathParameterAsPartOfThePath() throws Exception {
+            try (var gateway = startWith(Rule.PATH_PARAMETER.relaxed)) {
+                assertEquals(200, send(gateway, "/api/cars;x=1", "").statusCode());
+            }
+
+            HttpRequestContainer container = received.remove();
+            assertEquals("any", container.routeName(), "The placeholder route should match, not /api/cars");
+            assertEquals("cars;x=1", container.pathParameters().get("name"));
+        }
+
+        @ParameterizedTest
+        @CsvSource({"1024, 200", "1025, 400"})
+        @DisplayName("Should refuse a path, a query value and a header value of more than 1,024 characters")
+        void shouldRefuseMoreThan1024Characters(int length, int expected) throws Exception {
+            String path = "/api/cars/";
+            try (var gateway = startWith(ALL_RELAXED)) {
+                assertEquals(expected, send(gateway, path + "x".repeat(length - path.length()), "").statusCode(), "Path");
+                assertEquals(expected, send(gateway, path + "a?text=" + "x".repeat(length), "").statusCode(), "Query value");
+                assertEquals(expected, send(gateway, path + "a", "x".repeat(length)).statusCode(), "Header value");
+            }
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+                "/api/cars/a/.., Path traversal pattern detected",
+                "/api/cars/..%3B/admin, Path traversal pattern detected",
+                "/api/cars/a?text=../../etc/passwd, Path traversal pattern detected",
+                "/api/cars/a?text=..;/etc/passwd, Path traversal pattern detected",
+                "/api/cars/a?text=x%2500y, Null byte injection detected",
+                "/api/cars/a?text=x%0D%0Ay, Control characters detected"
+        })
+        @DisplayName("Should still refuse all other attacks if every rule is relaxed")
+        void shouldRefuseOtherAttacks(String path, String reason) throws Exception {
+            try (var gateway = startWith(ALL_RELAXED)) {
+                assertRefusedByGateway(send(gateway, path, ""), reason);
+                assertEquals(200, send(gateway, "/api/cars/a", "").statusCode(), "Control request");
+            }
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+                "/api/cars/..;/admin, 1, 400",
+                "/api/cars/a%2Fb, 1, 400",
+                "/api/cars/a%0Ab, 1, 400",
+                "/api//cars, 1, 400",
+                "/api/cars/a, 9000, 431"
+        })
+        @DisplayName("Should leave some refusals to the embedded server: an HTML page and no log entry")
+        void shouldLeaveSomeRefusalsToTheServer(String path, int headerLength, int status) throws Exception {
+            try (var gateway = startWith(ALL_RELAXED)) {
+                var response = send(gateway, path, "x".repeat(headerLength));
+
+                assertEquals(status, response.statusCode());
+                assertTrue(contentType(response).startsWith("text/html"), "Content type: " + contentType(response));
+            }
+            LogAsserts.assertNoLogMessagePresent(TestLogLevel.WARN, GatewayRequestHandler.class);
         }
     }
 
@@ -761,7 +954,7 @@ class GatewayRequestHandlerTest {
             schemaHandler = new GatewayRequestHandler(
                     toHandlers(routes, schemaQueue, GLOBAL_MAX_REQUEST_SIZE, schemaValidator, schemaEvents),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    new de.cuioss.http.security.monitoring.SecurityEventCounter(), schemaEvents,
+                    strictPipelines(), schemaEvents,
                     ForwardedRequestResolver.secureDefault(), false);
 
             schemaServer = LoopbackServer.start(schemaHandler);
@@ -988,7 +1181,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("health").path("/api/health")
                             .method("GET").build()), proxyQueue, GLOBAL_MAX_REQUEST_SIZE, null, proxyEvents),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    new de.cuioss.http.security.monitoring.SecurityEventCounter(), proxyEvents,
+                    strictPipelines(), proxyEvents,
                     ForwardedRequestResolver.create(false, Set.of("/nifi-proxy", "/gw"), Set.of(), "defaults"), true);
             proxyServer = LoopbackServer.start(proxyHandler);
         }
@@ -1034,7 +1227,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("status").path("/status/{traceId}")
                             .method("GET").build()), statusQueue, GLOBAL_MAX_REQUEST_SIZE, null, statusEvents),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    new de.cuioss.http.security.monitoring.SecurityEventCounter(), statusEvents,
+                    strictPipelines(), statusEvents,
                     ForwardedRequestResolver.create(false, Set.of("/nifi-proxy"), Set.of(), "defaults"), true);
 
             String traceId = UUID.randomUUID().toString();
@@ -1109,7 +1302,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("health").path("/api/health")
                             .method("GET").build()), q, GLOBAL_MAX_REQUEST_SIZE, null, events),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    new de.cuioss.http.security.monitoring.SecurityEventCounter(), events,
+                    strictPipelines(), events,
                     ForwardedRequestResolver.create(trustAll, allowlist, Set.of(), "defaults"),
                     trustAll || !allowlist.isEmpty());
         }
@@ -1198,7 +1391,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("data").path("/api/data")
                             .method("GET").build()), forwardedQueue, GLOBAL_MAX_REQUEST_SIZE, null, events),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    new de.cuioss.http.security.monitoring.SecurityEventCounter(), events,
+                    strictPipelines(), events,
                     ForwardedRequestResolver.create(false, Set.of(), trustedProxies, "defaults"), false);
         }
 

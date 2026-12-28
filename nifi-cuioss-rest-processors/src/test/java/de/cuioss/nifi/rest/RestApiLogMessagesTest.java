@@ -130,9 +130,9 @@ class RestApiLogMessagesTest {
     class IdentifierRanges {
 
         @Test
-        @DisplayName("INFO identifiers stay within the documented 1-22 range")
+        @DisplayName("INFO identifiers stay within the documented 1-23 range")
         void infoIdentifiersInRange() {
-            assertIdentifiersInRange(RestApiLogMessages.INFO.class, 1, 22);
+            assertIdentifiersInRange(RestApiLogMessages.INFO.class, 1, 23);
         }
 
         @Test

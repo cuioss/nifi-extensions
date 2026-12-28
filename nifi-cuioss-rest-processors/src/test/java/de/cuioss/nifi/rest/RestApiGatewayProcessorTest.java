@@ -42,6 +42,7 @@ import de.cuioss.test.generator.junit.parameterized.TypeGeneratorSource;
 import de.cuioss.test.juli.LogAsserts;
 import de.cuioss.test.juli.TestLogLevel;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
+import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.controller.AbstractControllerService;
 import org.apache.nifi.distributed.cache.client.DistributedMapCacheClient;
 import org.apache.nifi.distributed.cache.client.Serializer;
@@ -53,6 +54,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ArgumentsSource;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.URI;
@@ -605,6 +607,82 @@ class RestApiGatewayProcessorTest {
         void shouldLogServerStarted() {
             testRunner.run(1, false, true);
             LogAsserts.assertLogMessagePresentContaining(TestLogLevel.INFO, "REST-1:");
+        }
+    }
+
+    @Nested
+    @DisplayName("Request Checks")
+    class RequestChecks {
+
+        @ParameterizedTest
+        @CsvSource({
+                "rest.gateway.security-config.allow-path-parameters, false",
+                "rest.gateway.security-config.allow-line-breaks-in-parameter-values, false",
+                "rest.gateway.security-config.allow-encoded-line-breaks-in-headers, false",
+                "rest.gateway.security-config.fail-on-suspicious-patterns, true"
+        })
+        @DisplayName("Should offer the property with the strict value as default")
+        void shouldOfferThePropertyWithTheStrictDefault(String name, String strict) {
+            PropertyDescriptor descriptor = testRunner.getProcessor().getPropertyDescriptor(name);
+
+            assertTrue(testRunner.getProcessor().getPropertyDescriptors().contains(descriptor),
+                    "The property should be a static one");
+            assertEquals(strict, descriptor.getDefaultValue());
+            testRunner.assertValid();
+            testRunner.setProperty(name, "yes");
+            testRunner.assertNotValid();
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+                "rest.gateway.security-config.allow-path-parameters, true, /api/users/1;v=2/orders/3, -",
+                "rest.gateway.security-config.allow-line-breaks-in-parameter-values, true, /api/health?text=x%250D%250Ay, -",
+                "rest.gateway.security-config.allow-encoded-line-breaks-in-headers, true, /api/health, https://example.com/?text=x%0D%0Ay",
+                "rest.gateway.security-config.fail-on-suspicious-patterns, false, /api/health, javascript:alert(1)"
+        })
+        @DisplayName("Should refuse the request until the property relaxes the rule")
+        void shouldRefuseUntilThePropertyRelaxesTheRule(String name, String relaxed, String path, String referer)
+                throws Exception {
+            testRunner.run(1, false, true);
+            assertEquals(400, statusOf(path, referer), "By default the request should be refused");
+            testRunner.stop();
+
+            testRunner.setProperty(name, relaxed);
+            testRunner.run(1, false, true);
+            assertEquals(200, statusOf(path, referer), "The property should let the request pass");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"/health", "/metrics"})
+        @DisplayName("Should not take a path parameter for the path of a built-in endpoint")
+        void shouldNotReachBuiltInEndpoint(String path) throws Exception {
+            testRunner.setProperty("rest.gateway.security-config.allow-path-parameters", "true");
+            testRunner.run(1, false, true);
+
+            assertEquals(200, statusOf(path, "-"));
+            assertEquals(404, statusOf(path + ";x=1", "-"));
+        }
+
+        @Test
+        @DisplayName("Should log the settings when the gateway starts")
+        void shouldLogTheSettings() {
+            testRunner.setProperty("rest.gateway.security-config.allow-path-parameters", "true");
+
+            testRunner.run(1, false, true);
+
+            LogAsserts.assertLogMessagePresentContaining(TestLogLevel.INFO,
+                    "REST-23: Request checks configured: allow-path-parameters=true, "
+                            + "allow-line-breaks-in-parameter-values=false, allow-encoded-line-breaks-in-headers=false, "
+                            + "fail-on-suspicious-patterns=true");
+        }
+
+        private int statusOf(String path, String referer) throws Exception {
+            return httpClient.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + getServerPort() + path))
+                            .header("Authorization", "Bearer " + tokenHolder.getRawToken())
+                            .header("Referer", referer)
+                            .GET().build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode();
         }
     }
 

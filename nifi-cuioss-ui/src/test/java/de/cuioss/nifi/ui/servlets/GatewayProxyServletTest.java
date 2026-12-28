@@ -22,6 +22,7 @@ import de.cuioss.http.security.database.ModSecurityCRSAttackDatabase;
 import de.cuioss.http.security.database.OWASPTop10AttackDatabase;
 import de.cuioss.nifi.ui.util.ComponentConfigReader;
 import de.cuioss.test.juli.junit5.EnableTestLogger;
+import io.restassured.response.ValidatableResponse;
 import jakarta.json.Json;
 import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
@@ -123,6 +124,9 @@ class GatewayProxyServletTest {
     private static final AtomicReference<RuntimeException> configResolveException =
             new AtomicReference<>(null);
 
+    /** Address of the last test request that was sent to the gateway — reset before each test. */
+    private static final AtomicReference<String> sentTestRequest = new AtomicReference<>();
+
     /** Configurable processor properties — reset before each test. */
     private static final AtomicReference<Map<String, String>> processorProperties =
             new AtomicReference<>(createDefaultProperties());
@@ -218,6 +222,7 @@ class GatewayProxyServletTest {
                     if (gatewayFailing.get() || gatewayExecuteFailing.get()) {
                         throw new IOException("Connection refused");
                     }
+                    sentTestRequest.set(url);
                     return new GatewayResponse(200, "{\"result\":\"ok\"}",
                             Map.of("Content-Type", "application/json"));
                 }
@@ -267,6 +272,7 @@ class GatewayProxyServletTest {
         configResolveException.set(null);
         componentConfigReads.set(0);
         denyAuthorizationReadOrdinal.set(0);
+        sentTestRequest.set(null);
         processorProperties.set(createDefaultProperties());
         idpResponseBody.set("{\"access_token\":\"test-token\",\"expires_in\":300}");
         idpResponseStatus.set(200);
@@ -933,6 +939,112 @@ class GatewayProxyServletTest {
                     .then()
                     .statusCode(200)
                     .body("status", equalTo(200));
+        }
+    }
+
+    @Nested
+    @DisplayName("POST /test follows the request checks of the gateway")
+    class PostTestRequestChecks {
+
+        private static final String ALLOW_PATH_PARAMETERS = "rest.gateway.security-config.allow-path-parameters";
+
+        private ValidatableResponse sendTestRequest(String path) {
+            return handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("{\"path\":\"%s\",\"method\":\"GET\",\"headers\":{}}".formatted(path))
+                    .when()
+                    .post("/gateway/test")
+                    .then();
+        }
+
+        @Test
+        @DisplayName("Should refuse a path with a path parameter if the gateway refuses it")
+        void shouldRefusePathParameterByDefault() {
+            sendTestRequest("/api/cars;color=red")
+                    .statusCode(400)
+                    .body("error", containsString("Matrix parameter"));
+
+            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+        }
+
+        @Test
+        @DisplayName("Should send a path with a path parameter if the gateway accepts it")
+        void shouldSendPathParameterIfTheGatewayAcceptsIt() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            sendTestRequest("/api/cars;color=red").statusCode(200);
+
+            assertEquals("http://localhost:9443/api/cars;color=red", sentTestRequest.get());
+        }
+
+        @Test
+        @DisplayName("Should stay strict if the property refers to a NiFi parameter")
+        void shouldStayStrictForParameterReference() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "#{allow.path.parameters}");
+
+            sendTestRequest("/api/cars;color=red").statusCode(400);
+
+            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"/api/cars/..;/admin", "/api/../admin", "/api/a%2Fb", "/api/a%0D%0Ab"})
+        @DisplayName("Should refuse other attacks even if the gateway accepts path parameters")
+        void shouldRefuseOtherAttacks(String path) {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            sendTestRequest(path).statusCode(400);
+
+            assertNull(sentTestRequest.get(), "The gateway should not get the request");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"@evil.example/", ";@evil.example/", ";x=1/api/cars"})
+        @DisplayName("Should send nothing to another target if the gateway accepts path parameters")
+        void shouldStillCheckTheTarget(String path) {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            sendTestRequest(path)
+                    .statusCode(400)
+                    .body("error", equalTo("Only localhost targets allowed"));
+
+            assertNull(sentTestRequest.get(), "No request should be sent");
+        }
+
+        @Test
+        @DisplayName("Should check the address of an issuer strictly in any case")
+        void shouldCheckIssuerStrictly() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("""
+                            {"issuerUrl":"https://keycloak:8443/realms;x=1"}""")
+                    .when()
+                    .post("/gateway/discover-token-endpoint")
+                    .then()
+                    .statusCode(400)
+                    .body("error", containsString("Matrix parameter"));
+        }
+
+        @Test
+        @DisplayName("Should check the address of a token endpoint strictly in any case")
+        void shouldCheckTokenEndpointStrictly() {
+            processorProperties.get().put(ALLOW_PATH_PARAMETERS, "true");
+
+            handle.spec()
+                    .header("X-Processor-Id", PROCESSOR_ID)
+                    .contentType("application/json")
+                    .body("""
+                            {"tokenEndpointUrl":"https://keycloak:8443/realms;x=1/token",\
+                            "grantType":"client_credentials","clientId":"c","clientSecret":"s"}""")
+                    .when()
+                    .post("/gateway/token-fetch")
+                    .then()
+                    .statusCode(400)
+                    .body("error", containsString("Matrix parameter"));
         }
     }
 
