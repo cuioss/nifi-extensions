@@ -464,6 +464,11 @@ Header names, error codes, limits, attack texts and configuration keys are the c
 
 *Recommendation:* add the annotation to the ten classes, use a generator for printable text for path, query and claim values, and introduce one generator for valid identifiers.
 
+*Since the review:* a new test sends generated text as query values and compares the attributes with it (`QueryParametersTest`, #765).
+The text contains letters with accents and most other characters of a keyboard.
+With the old code, 19 of its 20 values failed (executed).
+Path and claim values are unchanged.
+
 [[_tqj_114]]
 === TQJ-114 — Unit tests depend on the developer's environment and contact the network
 

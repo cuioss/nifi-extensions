@@ -18,8 +18,6 @@ package de.cuioss.nifi.rest;
 
 import de.cuioss.http.forwarded.ForwardedResolverConfig;
 import de.cuioss.http.security.monitoring.SecurityEventCounter;
-import de.cuioss.http.security.pipeline.PipelineFactory;
-import de.cuioss.http.security.pipeline.PipelineFactory.PipelineSet;
 import de.cuioss.nifi.jwt.config.ConfigurationManager;
 import de.cuioss.nifi.jwt.config.JwtIssuerConfigService;
 import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
@@ -378,7 +376,7 @@ public class RestApiGatewayProcessor extends AbstractProcessor {
 
         boolean contextPathHonoringConfigured = trustAllProxyContextPaths || !allowedContextPaths.isEmpty();
         var gatewayHandler = new GatewayRequestHandler(handlers, configService, maxRequestSize,
-                createSecurityPipelines(context, httpSecurityEvents), gatewaySecurityEvents, forwardedResolver,
+                createRequestChecks(context, httpSecurityEvents), gatewaySecurityEvents, forwardedResolver,
                 contextPathHonoringConfigured);
 
         // Resolve optional SSL context for HTTPS
@@ -396,21 +394,21 @@ public class RestApiGatewayProcessor extends AbstractProcessor {
     }
 
     /**
-     * Builds the checks of the path, the query values and the header values of a request. Any client can
-     * reach the gateway, so they are strict, apart from the rules that the operator relaxes with the
+     * Builds the checks of the path, the query and the header values of a request. Any client can reach
+     * the gateway, so they are strict, apart from the rules that the operator relaxes with the
      * properties of {@link RequestSecurityConfig}.
      *
      * @param context            the source of the properties
      * @param httpSecurityEvents counts the refused requests
      * @return the checks for the {@link GatewayRequestHandler}
      */
-    private static PipelineSet createSecurityPipelines(ProcessContext context,
+    private static RequestChecks createRequestChecks(ProcessContext context,
             SecurityEventCounter httpSecurityEvents) {
         var checks = RequestSecurityConfig.from(name -> context.getProperty(name).getValue());
         LOGGER.info(RestApiLogMessages.INFO.REQUEST_CHECKS_CONFIGURED, checks.allowPathParameters(),
                 checks.allowLineBreaksInParameterValues(), checks.allowEncodedLineBreaksInHeaders(),
                 checks.failOnSuspiciousPatterns());
-        return PipelineFactory.createCommonPipelines(checks.toSecurityConfiguration(), httpSecurityEvents);
+        return RequestChecks.create(checks.toSecurityConfiguration(), httpSecurityEvents);
     }
 
     /**

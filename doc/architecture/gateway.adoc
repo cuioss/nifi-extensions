@@ -10,7 +10,7 @@ image::api-gateway-pattern.svg[RestApiGateway Pattern]
 
 The `GatewayRequestHandler` processes each request through a 7-stage pipeline:
 
-1. **Input Sanitization & Forwarded Resolution**: Checks and normalizes path, query parameters, and headers using cui-http `PipelineSet`. Returns 400 on invalid input. The checks are those of the strict preset; the operator can relax four of its rules, see link:../reference/configuration.adoc#request-checks[Checks of Incoming Requests]. In the same stage the full reverse-proxy / forwarded view is resolved *once* through the shared `ForwardedRequestResolver` (a thin wrapper over the cui-http `de.cuioss.http.forwarded.ForwardedHeaderResolver`): the honored context-path prefix, the forwarded scheme/host/port, and the forwarded client IP, all against the operator's trust model (allowlist / trust-all / trusted-proxies). cui-http handles the forwarded-value parsing, sanitization, and injection guards, while the gateway determines the context-path header precedence (`X-ProxyContextPath` before `X-Forwarded-Prefix`) via `GatewayRequestHandler.firstProxyContextPathHeader()`; the resolved `ResolvedForwarding` view is carried on the `SanitizedRequest`. Secure by default: with no opt-in nothing is honored, so a direct client cannot spoof any forwarded value. The honored context path is stripped from the path before route lookup; the honored scheme/host/port and context prefix are reflected in the absolute 202 `Location` header (built by `RequestUtils`); and the honored client IP is used for audit and rate-limit logging (falling back to the raw socket remote address).
+1. **Input Sanitization & Forwarded Resolution**: Checks and normalizes path, query parameters, and headers with the pipelines of cui-http (`RequestChecks`). The pipelines decode the path and the query themselves, so they get both as the client sent them. Returns 400 on invalid input. The checks are those of the strict preset; the operator can relax four of its rules, see link:../reference/configuration.adoc#request-checks[Checks of Incoming Requests]. In the same stage the full reverse-proxy / forwarded view is resolved *once* through the shared `ForwardedRequestResolver` (a thin wrapper over the cui-http `de.cuioss.http.forwarded.ForwardedHeaderResolver`): the honored context-path prefix, the forwarded scheme/host/port, and the forwarded client IP, all against the operator's trust model (allowlist / trust-all / trusted-proxies). cui-http handles the forwarded-value parsing, sanitization, and injection guards, while the gateway determines the context-path header precedence (`X-ProxyContextPath` before `X-Forwarded-Prefix`) via `GatewayRequestHandler.firstProxyContextPathHeader()`; the resolved `ResolvedForwarding` view is carried on the `SanitizedRequest`. Secure by default: with no opt-in nothing is honored, so a direct client cannot spoof any forwarded value. The honored context path is stripped from the path before route lookup; the honored scheme/host/port and context prefix are reflected in the absolute 202 `Location` header (built by `RequestUtils`); and the honored client IP is used for audit and rate-limit logging (falling back to the raw socket remote address).
 2. **Route Lookup**: Matches the sanitized path against the registered handlers using three ordered passes -- exact match, then prefix match, then pattern match against compiled `{placeholder}` route templates. The first pass to hit wins, so a literal path that also matches a pattern resolves to its exact handler. The prefix pass applies only to handlers that opt into it via `EndpointHandler.prefixMatch()`, which defaults to `false` -- in practice the built-in `/status` and `/attachments` handlers; a route configured through `restapi.<name>.path` is never prefix-matched. Pattern matches additionally extract the path parameters (see <<path-parameter-routes,Path-Parameter Routes>>). Returns 404 if no pass matches.
 3. **Method Check**: Verifies the HTTP method is allowed for the matched route. Returns 405 with `Allow` header if not.
 4. **JWT Authentication**: Auth-mode dispatch per endpoint: extracts `Bearer` token from the `Authorization` header and validates it via `JwtIssuerConfigService.validateToken()`. Returns 401 with `WWW-Authenticate: Bearer` on failure. Skipped for `NONE` and loopback `LOCAL_ONLY` requests. This runs before the body is read so unauthenticated clients cannot force the gateway to buffer request payloads.
@@ -254,6 +254,18 @@ to `PROCESSED` keeps its externally-written annotations.
 
 == FlowFile Output Attributes
 
+[IMPORTANT]
+====
+The values of `+http.*+`, `mime.type`, `+rest.api.pathparam.*+`, `rest.trace.parent.id` and
+`+jwt.content.*+` come from outside. The gateway refuses attacks on the HTTP layer, such as path
+traversal. It does not make a value safe for the systems behind the flow: quotation marks, `<`,
+`+$(...)+` and similar characters reach the attributes.
+
+Whatever builds a SQL statement, a command, a web page or a log entry from such a value has to
+escape it. If the target supports parameters, use them. `PutSQL`, for example, takes the values
+from the attributes `sql.args.N.type` and `sql.args.N.value`.
+====
+
 [cols="1,2"]
 |===
 |Attribute |Description
@@ -277,7 +289,7 @@ to `PROCESSED` keeps its externally-written annotations.
 |Content-Type of request body
 
 |`http.query.<name>`
-|Query parameter values (one attribute per parameter)
+|Decoded query parameter values (one attribute per parameter, with the first value if the parameter is repeated)
 
 |`http.header.<name>`
 |Request header values (one attribute per forwarded header, lower-cased name). Eight credential-bearing headers are stripped and never reach a FlowFile attribute or NiFi provenance: `authorization`, `cookie`, `set-cookie`, `proxy-authorization`, `x-api-key`, `api-key`, `x-api-token`, `x-auth-token`. The comparison is case-insensitive, so `Authorization` and `AUTHORIZATION` are excluded alike.

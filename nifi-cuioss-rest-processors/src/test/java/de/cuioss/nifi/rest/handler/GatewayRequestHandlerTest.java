@@ -18,8 +18,6 @@ package de.cuioss.nifi.rest.handler;
 
 import de.cuioss.http.security.config.SecurityConfiguration;
 import de.cuioss.http.security.database.*;
-import de.cuioss.http.security.pipeline.PipelineFactory;
-import de.cuioss.http.security.pipeline.PipelineFactory.PipelineSet;
 import de.cuioss.nifi.jwt.test.TestJwtIssuerConfigService;
 import de.cuioss.nifi.jwt.util.ForwardedRequestResolver;
 import de.cuioss.nifi.jwt.util.RequestSecurityConfig;
@@ -123,12 +121,12 @@ class GatewayRequestHandlerTest {
         }
     }
 
-    private static PipelineSet strictPipelines() {
-        return pipelines(SecurityConfiguration.strict());
+    private static RequestChecks strictChecks() {
+        return checksWith(SecurityConfiguration.strict());
     }
 
-    private static PipelineSet pipelines(SecurityConfiguration configuration) {
-        return PipelineFactory.createCommonPipelines(configuration,
+    private static RequestChecks checksWith(SecurityConfiguration configuration) {
+        return RequestChecks.create(configuration,
                 new de.cuioss.http.security.monitoring.SecurityEventCounter());
     }
 
@@ -543,7 +541,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("health").path("/api/health")
                             .method("GET").build()), tinyQueue, GLOBAL_MAX_REQUEST_SIZE, null, tinyEvents),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    strictPipelines(), tinyEvents,
+                    strictChecks(), tinyEvents,
                     ForwardedRequestResolver.secureDefault(), false);
 
             try (var tinyServer = LoopbackServer.start(tinyHandler)) {
@@ -691,9 +689,8 @@ class GatewayRequestHandlerTest {
 
             PATH_PARAMETER(new RequestSecurityConfig(true, false, false, true),
                 "/api/cars/a;color=red", "", "Matrix parameter detected in URL path"),
-            // Encoded twice, because the gateway decodes query values twice
             LINE_BREAK_IN_QUERY_VALUE(new RequestSecurityConfig(false, true, false, true),
-                    "/api/cars/a?text=x%250D%250Ay", "", "Control characters detected"),
+                    "/api/cars/a?text=x%0D%0Ay", "", "Control characters detected"),
             ENCODED_LINE_BREAK_IN_HEADER(new RequestSecurityConfig(false, false, true, true),
                     "/api/cars/a", "https://example.com/?text=x%0D%0Ay", "Invalid character detected"),
             SCRIPT_SCHEME_IN_HEADER(new RequestSecurityConfig(false, false, false, false),
@@ -722,7 +719,7 @@ class GatewayRequestHandlerTest {
                                     RouteConfiguration.builder().name("list").path("/api/cars").method("GET").build(),
                                     RouteConfiguration.builder().name("any").path("/api/{name}").method("GET").build()),
                             received, GLOBAL_MAX_REQUEST_SIZE, null, events),
-                    mockConfigService, GLOBAL_MAX_REQUEST_SIZE, pipelines(checks.toSecurityConfiguration()), events,
+                    mockConfigService, GLOBAL_MAX_REQUEST_SIZE, checksWith(checks.toSecurityConfiguration()), events,
                     ForwardedRequestResolver.secureDefault(), false));
         }
 
@@ -766,7 +763,7 @@ class GatewayRequestHandlerTest {
         @ParameterizedTest
         @CsvSource({
                 "/api/cars/a%3Bcolor=red, -, Matrix parameter detected in URL path",
-                "/api/cars/a?text=x%250Ay, -, Control characters detected",
+                "/api/cars/a?text=x%0Ay, -, Control characters detected",
                 "/api/cars/a, https://example.com/?text=x%0ay, Invalid character detected",
                 "/api/cars/a, vbscript:x, Suspicious pattern detected",
                 "/api/cars/a?text=JavaScript:x, -, Suspicious pattern detected",
@@ -828,8 +825,9 @@ class GatewayRequestHandlerTest {
                 "/api/cars/..%3B/admin, Path traversal pattern detected",
                 "/api/cars/a?text=../../etc/passwd, Path traversal pattern detected",
                 "/api/cars/a?text=..;/etc/passwd, Path traversal pattern detected",
-                "/api/cars/a?text=x%2500y, Null byte injection detected",
-                "/api/cars/a?text=x%0D%0Ay, Control characters detected"
+                "/api/cars/a?text=x%00y, Null byte injection detected",
+                "/api/cars/a?text=x%250D%250Ay, Double URL encoding detected",
+                "/api/cars/a?te%0D%0Axt=y, Control characters detected"
         })
         @DisplayName("Should still refuse all other attacks if every rule is relaxed")
         void shouldRefuseOtherAttacks(String path, String reason) throws Exception {
@@ -955,7 +953,7 @@ class GatewayRequestHandlerTest {
             schemaHandler = new GatewayRequestHandler(
                     toHandlers(routes, schemaQueue, GLOBAL_MAX_REQUEST_SIZE, schemaValidator, schemaEvents),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    strictPipelines(), schemaEvents,
+                    strictChecks(), schemaEvents,
                     ForwardedRequestResolver.secureDefault(), false);
 
             schemaServer = LoopbackServer.start(schemaHandler);
@@ -1182,7 +1180,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("health").path("/api/health")
                             .method("GET").build()), proxyQueue, GLOBAL_MAX_REQUEST_SIZE, null, proxyEvents),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    strictPipelines(), proxyEvents,
+                    strictChecks(), proxyEvents,
                     ForwardedRequestResolver.create(false, Set.of("/nifi-proxy", "/gw"), Set.of(), "defaults"), true);
             proxyServer = LoopbackServer.start(proxyHandler);
         }
@@ -1228,7 +1226,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("status").path("/status/{traceId}")
                             .method("GET").build()), statusQueue, GLOBAL_MAX_REQUEST_SIZE, null, statusEvents),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    strictPipelines(), statusEvents,
+                    strictChecks(), statusEvents,
                     ForwardedRequestResolver.create(false, Set.of("/nifi-proxy"), Set.of(), "defaults"), true);
 
             String traceId = UUID.randomUUID().toString();
@@ -1303,7 +1301,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("health").path("/api/health")
                             .method("GET").build()), q, GLOBAL_MAX_REQUEST_SIZE, null, events),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    strictPipelines(), events,
+                    strictChecks(), events,
                     ForwardedRequestResolver.create(trustAll, allowlist, Set.of(), "defaults"),
                     trustAll || !allowlist.isEmpty());
         }
@@ -1392,7 +1390,7 @@ class GatewayRequestHandlerTest {
                     toHandlers(List.of(RouteConfiguration.builder().name("data").path("/api/data")
                             .method("GET").build()), forwardedQueue, GLOBAL_MAX_REQUEST_SIZE, null, events),
                     mockConfigService, GLOBAL_MAX_REQUEST_SIZE,
-                    strictPipelines(), events,
+                    strictChecks(), events,
                     ForwardedRequestResolver.create(false, Set.of(), trustedProxies, "defaults"), false);
         }
 

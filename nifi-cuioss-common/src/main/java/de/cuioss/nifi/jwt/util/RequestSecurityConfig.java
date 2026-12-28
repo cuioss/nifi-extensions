@@ -24,7 +24,7 @@ import java.util.function.Function;
 /**
  * The checks of incoming requests that an operator of the REST gateway can relax.
  * <p>
- * The gateway checks the path, the query values and the header values of every request with
+ * The gateway checks the path, the query and the header values of every request with
  * {@link SecurityConfiguration#strict()}. Four of these rules can refuse a request that a client
  * sends for a good reason, so the processor has a property for each of them. Every other rule stays
  * strict.

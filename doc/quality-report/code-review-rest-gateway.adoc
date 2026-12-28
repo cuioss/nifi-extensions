@@ -294,11 +294,11 @@ Shorten each value in a message.
 Create the builder factory once and reuse it.
 
 [[_gw_129]]
-=== GW-129 — Query values are decoded twice: ordinary values are refused, others are changed, and encoded control characters get through (partly fixed)
+=== GW-129 — Query values are decoded twice: ordinary values are refused, others are changed, and encoded control characters get through (fixed)
 
 * Severity: MAJOR | Category: correctness, security | Evidence: executed
 * Location: GRH `:201-204`, `:522-528`; library `cui-http` 3.2, `URLParameterValidationPipeline`, `DecodingStage`
-* State: partly fixed on 27 December 2026, see the note *Since the review*
+* State: fixed on 28 December 2026, see the note *Since the review*
 
 Jetty decodes the query string.
 The gateway then passes the decoded value to a pipeline that expects the encoded form: it first checks the characters allowed in a URL and then decodes a second time.
@@ -329,14 +329,27 @@ Then check the result for control characters: for values, the pipeline accepts `
 Add tests that compare the attribute with the value the client meant.
 Clients that encode twice today will be refused afterwards; mention this in the release notes.
 
-*Since the review:* this project uses cui-http 3.4 (#759), which refuses line breaks in query values.
-`?a=x%250d%250ay` is now answered with 400 (executed).
-The other lines of the table have not changed: ordinary values are still refused or altered, and `<b>` still gets through if it is encoded twice, as does a tab.
-The recommendation stays the same.
-With the raw value, the pipeline now refuses encoded line breaks by itself, so only the tab still needs a check.
+*Since the review:* the gateway passes the query on as the client sent it, and the pipeline of cui-http decodes it once (#765).
+All requests of the table were sent again (executed):
 
-The property `rest.gateway.security-config.allow-line-breaks-in-parameter-values` can allow line breaks again (<<_gw_131,GW-131>>).
-As long as the gateway decodes twice, this only helps clients that encode twice: `?a=x%0d%0ay` is still answered with 400 (executed).
+[cols="2,3", options="header"]
+|===
+|Request |Result now
+
+|`?a=hello%20world`, `?a=hello+world`, `?a=K%C3%B6ln`, `?a=%22x%22`, `?a=100%25`, `?a=2026-12-25T10:00:00%2B02:00`, `?a=C%2B%2B`, `?a=%3Cb%3E`
+|Accepted, and the attribute contains what the client meant
+|`?a=x%0d%0ay`
+|400. The property `rest.gateway.security-config.allow-line-breaks-in-parameter-values` can allow it (<<_gw_131,GW-131>>)
+|`?a=x%250d%250ay`, `?a=%253Cb%253E`
+|400 "Double URL encoding detected"
+|===
+
+A tab (`%09`) is still accepted.
+cui-http treats it as ordinary text, also in the strict preset, and it does less harm than a line break.
+All other control characters are refused.
+
+Clients that encode twice are refused now.
+And as `<` or a quotation mark reaches the attributes when it is encoded once, the documentation now warns about such values (xref:security-review.adoc#_sec_109[SEC-109]).
 
 [[_gw_130]]
 === GW-130 — 200 clients that send their body slowly stop the gateway
@@ -512,10 +525,11 @@ The library already offers the stronger variant: `resolve(headers, peer)` ignore
 Without this condition, setups that only use `trust-all` or the list of context paths would lose their forwarded headers.
 
 [[_gw_116]]
-=== GW-116 — Query strings: errors 500, unchecked names, and lost values
+=== GW-116 — Query strings: errors 500, unchecked names, and lost values (fixed)
 
 * Severity: MINOR | Category: correctness, security | Evidence: executed
 * Location: GRH `:519-529`
+* State: fixed on 28 December 2026, see the note *Since the review*
 
 * `?a=%ZZ` and `?a=%C0%AF` are answered with 500 instead of 400.
 This happens before the token is checked, writes an ERROR with a complete stack trace, and raises the counter for faults of the server (GRH `:229-237`), so a stranger can trigger alarms.
@@ -529,9 +543,16 @@ The one for values would not help, because it accepts `%0d%0a` (executed).
 Refuse empty names in addition.
 Turn decoding errors into 400; with the fix for <<_gw_129,GW-129>> the pipeline does this itself.
 
-*Since the review:* with cui-http 3.4 (#759), the pipeline for values refuses `%0d%0a` as well (executed).
-It still accepts a tab, so the one for names remains the right choice.
-The gateway still does not check names (executed).
+*Since the review:* the gateway decodes and checks the names as well (#765).
+All of this was executed:
+
+* `?a=%ZZ` and `?a=%C0%AF` are answered with 400. They write one WARN and raise the counter for refused requests, no longer the one for faults of the server.
+* A name is refused with 400 if it is empty, or if it contains a control character such as a line break, an invisible character, a space, `=`, `&`, `;` or `#`.
+* Of `?a=1&a=2`, the first value is still kept. The reference says so now.
+
+Unlike the recommendation, the gateway uses only the decoding step of the pipeline for names.
+The complete pipeline also refuses names with more than 64 characters, and brackets that are not encoded, for example in `ids[]=1`.
+Many clients send such names, and they do no harm here.
 
 [[_gw_117]]
 === GW-117 — The `Location` header contains the wrong port behind a usual proxy
@@ -735,12 +756,20 @@ Document all these limits.
 *Since the review:* with cui-http 3.4 (#759), the gateway answers more requests with 400 than before (executed):
 
 * a path with `;`, for example `;jsessionid=1`, or with `..` at the end,
-* a query value with a line break that is encoded twice (<<_gw_129,GW-129>>), with `/..` at the end, or with a `..` before a `;`,
-* the line separator U+2028 in a path, or encoded twice in a query value,
+* a query value with `/..` at the end, or with a `..` before a `;`,
+* the line separator U+2028 in a path,
 * a header value with an encoded line break (`%0d` or `%0a`), for example a `Referer` that contains a form field with several lines,
 * a header value that starts with `javascript:` or `vbscript:`.
 
 If `trusted-proxies` is set, there is one more change: with a malformed `Forwarded` header, the gateway now ignores `X-Forwarded-For` as well, and the FlowFile names the address of the connection (executed).
+
+Since the gateway decodes the query only once (#765), it also refuses (executed):
+
+* names and values that are encoded twice (<<_gw_129,GW-129>>),
+* some names, for example with a space or without any character (<<_gw_116,GW-116>>),
+* query values whose encoded form has more than 1,024 characters. Before, the decoded form counted.
+
+In return, it accepts ordinary values that it refused before, for example with a space or an umlaut.
 
 Mention all this in the notes of the next release, because clients that work with 0.8.1 can be affected.
 
@@ -759,7 +788,7 @@ Each property was tried at the gateway, with all others left strict (executed):
 
 |Line break in a query value
 |`allow-line-breaks-in-parameter-values`
-|The attribute contains a real line break. It only passes if the client encodes it twice, because the gateway decodes twice (<<_gw_129,GW-129>>).
+|The attribute contains a real line break.
 
 |`%0d` or `%0a` in a header value
 |`allow-encoded-line-breaks-in-headers`

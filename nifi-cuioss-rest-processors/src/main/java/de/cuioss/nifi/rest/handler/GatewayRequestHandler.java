@@ -20,8 +20,6 @@ import de.cuioss.http.forwarded.ResolvedForwarding;
 import de.cuioss.http.security.config.SecurityConfiguration;
 import de.cuioss.http.security.exceptions.UrlSecurityException;
 import de.cuioss.http.security.monitoring.SecurityEventCounter;
-import de.cuioss.http.security.pipeline.PipelineFactory;
-import de.cuioss.http.security.pipeline.PipelineFactory.PipelineSet;
 import de.cuioss.nifi.jwt.config.JwtIssuerConfigService;
 import de.cuioss.nifi.jwt.util.AuthorizationRequirements;
 import de.cuioss.nifi.jwt.util.AuthorizationValidator;
@@ -77,7 +75,7 @@ public class GatewayRequestHandler extends Handler.Abstract {
     private final List<PatternRoute> patternRoutes;
     private final JwtIssuerConfigService configService;
     private final int globalMaxRequestSize;
-    private final PipelineSet securityPipelines;
+    private final RequestChecks requestChecks;
     /**
      * The configured resolver that resolves the full forwarded view (context-path,
      * scheme, host, port, client IP) from the request headers against the operator's
@@ -157,7 +155,7 @@ public class GatewayRequestHandler extends Handler.Abstract {
             JwtIssuerConfigService configService,
             int globalMaxRequestSize) {
         this(handlers, configService, globalMaxRequestSize,
-                PipelineFactory.createCommonPipelines(SecurityConfiguration.strict(), new SecurityEventCounter()),
+                RequestChecks.create(SecurityConfiguration.strict(), new SecurityEventCounter()),
                 new GatewaySecurityEvents(), ForwardedRequestResolver.secureDefault(), false);
     }
 
@@ -168,8 +166,8 @@ public class GatewayRequestHandler extends Handler.Abstract {
      * @param handlers                     ordered list of endpoint handlers
      * @param configService                JWT issuer config service for token validation
      * @param globalMaxRequestSize         global maximum request body size in bytes
-     * @param securityPipelines            the checks of the path, the query values and the header values.
-     *                                     A request that breaks one of their rules is answered with 400
+     * @param requestChecks                the checks of the path, the query and the header values. A
+     *                                     request that breaks one of their rules is answered with 400
      * @param gatewaySecurityEvents        pre-created gateway event counter
      * @param forwardedResolver            the configured resolver for the reverse-proxy /
      *                                     forwarded-header family (secure-by-default honors nothing)
@@ -182,7 +180,7 @@ public class GatewayRequestHandler extends Handler.Abstract {
             List<EndpointHandler> handlers,
             JwtIssuerConfigService configService,
             int globalMaxRequestSize,
-            PipelineSet securityPipelines,
+            RequestChecks requestChecks,
             GatewaySecurityEvents gatewaySecurityEvents,
             ForwardedRequestResolver forwardedResolver,
             boolean contextPathHonoringConfigured) {
@@ -190,7 +188,7 @@ public class GatewayRequestHandler extends Handler.Abstract {
         this.globalMaxRequestSize = globalMaxRequestSize;
         this.forwardedResolver = Objects.requireNonNull(forwardedResolver);
         this.contextPathHonoringConfigured = contextPathHonoringConfigured;
-        this.securityPipelines = Objects.requireNonNull(securityPipelines);
+        this.requestChecks = Objects.requireNonNull(requestChecks);
         this.gatewaySecurityEvents = Objects.requireNonNull(gatewaySecurityEvents);
 
         this.handlerMap = new LinkedHashMap<>();
@@ -503,20 +501,12 @@ public class GatewayRequestHandler extends Handler.Abstract {
             Request request, Response response, Callback callback,
             String method, String path, String remoteHost) {
         try {
-            String sanitizedPath = securityPipelines.urlPathPipeline().validate(path)
+            String sanitizedPath = requestChecks.path().validate(path)
                     .orElse(path);
 
-            // Single-value contract for query parameters: a repeated parameter takes its FIRST
-            // value (Jetty's Fields.getValue returns the first), and getNames() yields each name
-            // once — so a downstream FlowFile http.query.<name> attribute is deterministic.
-            var queryParams = Request.extractQueryParameters(request);
-            Map<String, String> sanitizedParams = new LinkedHashMap<>();
-            for (String name : queryParams.getNames()) {
-                String sanitizedValue = securityPipelines.urlParameterPipeline()
-                        .validate(queryParams.getValue(name))
-                        .orElse(queryParams.getValue(name));
-                sanitizedParams.put(name, sanitizedValue);
-            }
+            // The raw query, because the checks decode it. Request.extractQueryParameters would
+            // decode it before them, so ordinary values would be decoded twice and refused.
+            Map<String, String> sanitizedParams = requestChecks.readQuery(request.getHttpURI().getQuery());
 
             // Single-value contract for headers: credential-bearing headers are excluded outright
             // (never leaked into http.header.* attributes / provenance), and repeated or
@@ -528,7 +518,7 @@ public class GatewayRequestHandler extends Handler.Abstract {
                 if (isSensitiveHeader(field.getName())) {
                     continue;
                 }
-                String sanitizedValue = securityPipelines.headerValuePipeline()
+                String sanitizedValue = requestChecks.headerValue()
                         .validate(field.getValue())
                         .orElse(field.getValue());
                 mergeHeaderValue(sanitizedHeaders, field.getName(), sanitizedValue);
