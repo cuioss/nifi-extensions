@@ -384,7 +384,7 @@ If the gateway uses TLS, only services with a certificate that the JVM trusts ca
 *Recommendation:* require a leading slash, build the address from its parts instead of joining text, and compare scheme, host and port before the request is sent.
 Check the type of the component as well: the port comes from a property that a component of any type can have (executed).
 
-*Since the review:* the servlet only sends requests to servers that belong to the selected gateway.
+*Since the review:* the servlet only passes requests on to addresses that come from the settings of the selected gateway: its own port, and its issuers.
 All of this was executed:
 
 * A test request only goes to the host and port of the gateway (#764). A path that changes one of them is answered with 400.
@@ -393,6 +393,9 @@ All of this was executed:
 
 The tester now shows why a request was refused.
 Before, it only said "HTTP 400: Bad Request".
+
+The servlet compares addresses. It does not know who answers there.
+If the gateway is stopped and another program uses its port, this program gets the test request.
 
 Whoever may change a gateway can still choose its port, and whoever may change its issuer service can choose the issuers.
 That is what these rights are for.

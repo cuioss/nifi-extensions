@@ -107,7 +107,7 @@ Five findings are fixed, and thirteen are partly fixed:
 | Nothing.
 
 | xref:code-review-ui.adoc#_ui_119[UI-119], MAJOR, fixed
-| Test requests of the UI only go to the selected gateway, and token requests only to its issuers.
+| Test requests of the UI only go to the host and port of the selected gateway, and token requests only to its issuers.
 | Nothing.
 
 | xref:code-review-rest-gateway.adoc#_gw_116[GW-116], MINOR, fixed

@@ -42,6 +42,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ArgumentsSource;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -53,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.easymock.EasyMock.createNiceMock;
 import static org.easymock.EasyMock.replay;
@@ -1106,8 +1108,13 @@ class GatewayProxyServletTest {
                     .then());
         }
 
+        /** Everything that a GET request can read. A path that is added to the servlet is tested as well. */
+        static Stream<String> readablePaths() {
+            return Stream.concat(Stream.of("/config"), GatewayProxyServlet.ALLOWED_MANAGEMENT_PATHS.stream()).sorted();
+        }
+
         @ParameterizedTest
-        @ValueSource(strings = {"/config", "/metrics", "/health"})
+        @MethodSource("readablePaths")
         @DisplayName("Should read nothing from another component")
         void shouldRefuseManagementRequest(String path) {
             componentClass.set(UPDATE_ATTRIBUTE);
