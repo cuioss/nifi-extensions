@@ -79,7 +79,7 @@ Eight points deserve attention first:
 
 | Browser → servlets of the UI
 | NiFi login, protection against cross-site requests by NiFi, right to read the component
-| Three endpoints without a permission check (xref:code-review-ui.adoc#_ui_147[UI-147]), viewers reach `local-only` routes (xref:code-review-ui.adoc#_ui_116[UI-116]) and other ports of the identity provider (xref:code-review-ui.adoc#_ui_119[UI-119]) and see routes of other teams (<<_sec_123,SEC-123>>), blocked web threads (<<_sec_115,SEC-115>>)
+| Three endpoints without a permission check (xref:code-review-ui.adoc#_ui_147[UI-147]), viewers reach `local-only` routes (xref:code-review-ui.adoc#_ui_116[UI-116]), blocked web threads (<<_sec_115,SEC-115>>)
 
 | UI → settings in NiFi
 | Right to change the component, revision number of NiFi
@@ -328,7 +328,7 @@ While a request is checked, 9 of 15 end closed; for mistakes in the settings it 
 
 | "Input Sanitization" and "injection guards" (`gateway.adoc:13`)
 | partly
-| Good against path traversal. But paths are also rewritten in a way that proxies do not know (<<_sec_129,SEC-129>>), query values can bypass the check (xref:code-review-rest-gateway.adoc#_gw_129[GW-129]), and the words suggest more than is checked (<<_sec_109,SEC-109>>).
+| Good against path traversal. But paths are also rewritten in a way that proxies do not know (<<_sec_129,SEC-129>>), and the words suggest more than is checked (<<_sec_109,SEC-109>>).
 
 | Unauthenticated clients "cannot force the gateway to buffer request payloads" (`gateway.adoc:16`)
 | yes
@@ -340,7 +340,7 @@ While a request is checked, 9 of 15 end closed; for mistakes in the settings it 
 
 | "per-component NiFi authorization" for the UI (`gateway.adoc:118`)
 | partly
-| Three endpoints do not check it (xref:code-review-ui.adoc#_ui_147[UI-147]). The others ask only whether the user may read the component, not whether it is a gateway (<<_sec_123,SEC-123>>).
+| Three endpoints do not check it (xref:code-review-ui.adoc#_ui_147[UI-147]). The others ask only whether the user may read the component. Since 28 December 2026, those for the gateway also ask whether it is a gateway (<<_sec_123,SEC-123>>).
 
 | The token check of the UI uses "the same configuration as the processor" (`configuration.adoc:672`)
 | only for issuers
@@ -1165,10 +1165,11 @@ The gateway and the JWT processor are not affected, because they use the validat
 One validator per component is better still, and it also solves the lock described in <<_sec_115,SEC-115>>.
 
 [[_sec_123]]
-=== SEC-123 — Everybody who may read any component sees the routes of the configuration file
+=== SEC-123 — Everybody who may read any component sees the routes of the configuration file (fixed)
 
 * Severity: MINOR | Category: information disclosure | Evidence: executed
 * Location: GPS `:212-218`, `:931-934`, `:947-959`
+* State: fixed on 28 December 2026, see the note *Since the review*
 
 `/gateway/config` checks that the user may read the component in the header, but not that this component is a gateway.
 The answer always contains the routes from the configuration file.
@@ -1178,6 +1179,9 @@ The list also shows which routes need no token.
 
 *Recommendation:* answer only if the component is a `RestApiGatewayProcessor`; the class name is known at this place already.
 The endpoints for test, health and metrics need the same check, because they take the port from a property that any component can have.
+
+*Since the review:* all endpoints for the gateway answer with 400 if the component is not a `RestApiGatewayProcessor` (#766, executed).
+A user who may read one gateway still sees all routes of the file, because every gateway serves them.
 
 [[_sec_128]]
 === SEC-128 — Issuers and routes with certain names are active, but the UI does not show them

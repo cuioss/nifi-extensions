@@ -52,6 +52,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -60,9 +61,10 @@ import java.util.stream.Collectors;
  * Proxies requests to the gateway's embedded Jetty server (which runs
  * on a different port than NiFi).
  *
- * <p>Supports five endpoints:
+ * <p>Supports six endpoints:
  * <ul>
  *     <li>{@code GET /gateway/metrics} — proxies to gateway's {@code /metrics}</li>
+ *     <li>{@code GET /gateway/health} — proxies to gateway's {@code /health}</li>
  *     <li>{@code GET /gateway/config} — served locally from processor properties</li>
  *     <li>{@code POST /gateway/test} — proxies an arbitrary test request to the gateway</li>
  *     <li>{@code POST /gateway/token-fetch} — proxies an OAuth token request to the IDP</li>
@@ -70,7 +72,8 @@ import java.util.stream.Collectors;
  * </ul>
  *
  * <p><strong>Security:</strong> Whitelist-based path validation for GET requests.
- * SSRF protection for test requests (they only go to the gateway of the selected processor).
+ * SSRF protection: the selected component has to be a gateway. A test request only goes to the port of
+ * this gateway, and a token request only to the scheme, host and port of one of its issuers.
  *
  * @see <a href="https://github.com/cuioss/nifi-extensions/tree/main/doc/reference/configuration.adoc">Configuration Reference</a>
  */
@@ -84,6 +87,8 @@ public class GatewayProxyServlet extends HttpServlet {
     static final Set<String> ALLOWED_MANAGEMENT_PATHS = Set.of("/metrics", "/health");
     private static final String CONFIG_PATH = "/config";
     private static final String PROCESSOR_ID_HEADER = "X-Processor-Id";
+    /** The class name that NiFi reports for a gateway. This module does not depend on the class itself. */
+    private static final String GATEWAY_CLASS = "de.cuioss.nifi.rest.RestApiGatewayProcessor";
     static final String GATEWAY_PORT_PROPERTY = "rest.gateway.listening.port";
     private static final String MAX_REQUEST_SIZE_PROPERTY = "rest.gateway.max.request.size";
     private static final String QUEUE_SIZE_PROPERTY = "rest.gateway.request.queue.size";
@@ -216,9 +221,8 @@ public class GatewayProxyServlet extends HttpServlet {
 
             // Serve /config directly from processor properties
             if (CONFIG_PATH.equals(pathInfo)) {
-                var componentConfig = resolveComponentConfig(processorId, req);
-                writeConfigResponse(resp, componentConfig.properties(),
-                        componentConfig.componentClass());
+                var gateway = resolveGateway(processorId, req);
+                writeConfigResponse(resp, gateway.properties(), gateway.componentClass());
                 return;
             }
 
@@ -422,11 +426,12 @@ public class GatewayProxyServlet extends HttpServlet {
      * @param processorId the NiFi processor UUID
      * @param request     the current HTTP servlet request (for authentication context)
      * @return the resolved gateway endpoint
+     * @throws IllegalArgumentException if the component is not a gateway
      * @throws IOException if unable to fetch component config
      */
     protected GatewayEndpoint resolveGatewayEndpoint(String processorId, HttpServletRequest request)
             throws IOException {
-        Map<String, String> properties = resolveComponentConfig(processorId, request).properties();
+        Map<String, String> properties = resolveGateway(processorId, request).properties();
 
         String portStr = properties.get(GATEWAY_PORT_PROPERTY);
         if (portStr == null) {
@@ -443,17 +448,27 @@ public class GatewayProxyServlet extends HttpServlet {
     }
 
     /**
-     * Resolves all processor properties for the given processor ID.
+     * Reads the configuration of the selected gateway and refuses every other component.
+     * <p>
+     * The properties of the gateway decide which servers this servlet sends requests to. A component of
+     * any type can have properties with the same names, so without this check whoever may change any
+     * component could choose the target.
      *
      * @param processorId the NiFi processor UUID
      * @param request     the current HTTP servlet request (for authentication context)
-     * @return the processor properties map
+     * @return the configuration of the gateway
+     * @throws IllegalArgumentException if the component is not a gateway
      * @throws IOException if unable to fetch component config
      */
-    protected Map<String, String> resolveProcessorProperties(String processorId,
+    private ComponentConfigReader.ComponentConfig resolveGateway(String processorId,
             HttpServletRequest request) throws IOException {
-        var reader = new ComponentConfigReader(requireContext());
-        return reader.getProcessorProperties(processorId, request);
+        var component = resolveComponentConfig(processorId, request);
+        if (!GATEWAY_CLASS.equals(component.componentClass())) {
+            LOGGER.warn(UILogMessages.WARN.COMPONENT_IS_NO_GATEWAY, processorId, component.componentClass());
+            throw new IllegalArgumentException(
+                    "Component " + processorId + " is not a RestApiGatewayProcessor");
+        }
+        return component;
     }
 
     /**
@@ -637,13 +652,12 @@ public class GatewayProxyServlet extends HttpServlet {
                 return;
             }
 
-            // SSRF protection: check token endpoint host against allowed issuer hosts
-            Set<String> allowedHosts = resolveAllowedIssuerHosts(processorId, req);
-            if (!isAllowedTokenEndpointHost(tokenEndpointUrl, allowedHosts)) {
+            // SSRF protection, and the secrets of the request must only go to the identity provider
+            if (!isAllowedAddress(tokenEndpointUrl, resolveAllowedOrigins(processorId, req))) {
                 LOGGER.warn(UILogMessages.WARN.GATEWAY_TOKEN_FETCH_SSRF_BLOCKED,
                         LogSanitizer.forLog(tokenEndpointUrl));
                 sendErrorResponse(resp, HttpServletResponse.SC_BAD_REQUEST,
-                        "Token endpoint host not allowed");
+                        "The token endpoint must have the scheme, host and port of a configured issuer");
                 return;
             }
 
@@ -697,11 +711,10 @@ public class GatewayProxyServlet extends HttpServlet {
             }
 
             // SSRF protection
-            Set<String> allowedHosts = resolveAllowedIssuerHosts(processorId, req);
-            if (!isAllowedTokenEndpointHost(issuerUrl, allowedHosts)) {
+            if (!isAllowedAddress(issuerUrl, resolveAllowedOrigins(processorId, req))) {
                 LOGGER.warn(UILogMessages.WARN.GATEWAY_TOKEN_FETCH_SSRF_BLOCKED, LogSanitizer.forLog(issuerUrl));
                 sendErrorResponse(resp, HttpServletResponse.SC_BAD_REQUEST,
-                        "Issuer host not allowed");
+                        "The issuer must have the scheme, host and port of a configured issuer");
                 return;
             }
 
@@ -799,22 +812,21 @@ public class GatewayProxyServlet extends HttpServlet {
     }
 
     /**
-     * Resolves the set of allowed hosts for token endpoint SSRF protection: exactly the hosts of
-     * the {@code issuer.*.issuer} URLs configured on the linked controller service.
+     * Resolves where token requests may go: exactly to the scheme, host and port of the
+     * {@code issuer.*.issuer} URLs configured on the linked controller service.
      *
      * <p>The set starts empty and is deny-by-default — an empty result rejects every candidate
-     * through {@link #isAllowedTokenEndpointHost}, it is never treated as allow-all. Loopback is
+     * through {@link #isAllowedAddress}, it is never treated as allow-all. Loopback is
      * reachable only when a configured issuer URL is itself a loopback URL; there is no
      * unconditional localhost seed, because that seed let any caller reach every service bound to
      * the NiFi host's loopback interface.
      */
-    Set<String> resolveAllowedIssuerHosts(String processorId,
+    Set<Origin> resolveAllowedOrigins(String processorId,
             HttpServletRequest request) throws IOException {
-        Set<String> hosts = new HashSet<>();
+        Set<Origin> origins = new HashSet<>();
 
         try {
-            Map<String, String> processorProps = resolveProcessorProperties(
-                    processorId, request);
+            Map<String, String> processorProps = resolveGateway(processorId, request).properties();
 
             // Find CS reference property
             String csId = null;
@@ -829,12 +841,11 @@ public class GatewayProxyServlet extends HttpServlet {
             if (csId != null) {
                 Map<String, String> csProps =
                         resolveControllerServiceProperties(csId, request);
-                // Extract hosts from issuer.*.issuer properties
                 for (Map.Entry<String, String> entry : csProps.entrySet()) {
                     if (entry.getKey().endsWith(ISSUER_PROPERTY_SUFFIX)
                             && entry.getValue() != null
                             && !entry.getValue().isBlank()) {
-                        extractHost(entry.getValue(), hosts);
+                        addOrigin(entry.getValue(), origins);
                     }
                 }
             }
@@ -843,7 +854,7 @@ public class GatewayProxyServlet extends HttpServlet {
                     e.getMessage());
         }
 
-        return hosts;
+        return origins;
     }
 
     /**
@@ -856,27 +867,47 @@ public class GatewayProxyServlet extends HttpServlet {
         return reader.getControllerServicePropertiesViaRest(csId, request);
     }
 
-    private static void extractHost(String urlString, Set<String> hosts) {
+    private static void addOrigin(String issuer, Set<Origin> origins) {
         try {
-            URI uri = URI.create(urlString);
-            String host = uri.getHost();
-            if (host != null && !host.isBlank()) {
-                hosts.add(host.toLowerCase(Locale.ROOT));
-            }
+            Origin.of(URI.create(issuer)).ifPresent(origins::add);
         } catch (IllegalArgumentException e) {
             LOGGER.warn(UILogMessages.WARN.MALFORMED_ISSUER_URL,
-                    LogSanitizer.forLog(urlString));
+                    LogSanitizer.forLog(issuer));
         }
     }
 
-    static boolean isAllowedTokenEndpointHost(String url, Set<String> allowedHosts) {
+    static boolean isAllowedAddress(String address, Set<Origin> allowedOrigins) {
         try {
-            URI uri = URI.create(url);
-            String host = uri.getHost();
-            if (host == null) return false;
-            return allowedHosts.contains(host.toLowerCase(Locale.ROOT));
+            return Origin.of(URI.create(address)).filter(allowedOrigins::contains).isPresent();
         } catch (IllegalArgumentException e) {
             return false;
+        }
+    }
+
+    /**
+     * The scheme, host and port of an address. They decide which server gets a request, and whether it
+     * is encrypted. Different spellings of the same address are equal: upper case does not matter, and a
+     * missing port is the default port of the scheme.
+     */
+    record Origin(String scheme, String host, int port) {
+
+        private static final Map<String, Integer> DEFAULT_PORTS = Map.of("http", 80, "https", 443);
+
+        /**
+         * @param address any address
+         * @return its origin, or empty if it is not an absolute http or https address
+         */
+        static Optional<Origin> of(URI address) {
+            if (address.getScheme() == null || address.getHost() == null) {
+                return Optional.empty();
+            }
+            String scheme = address.getScheme().toLowerCase(Locale.ROOT);
+            Integer defaultPort = DEFAULT_PORTS.get(scheme);
+            if (defaultPort == null) {
+                return Optional.empty();
+            }
+            int port = address.getPort() == -1 ? defaultPort : address.getPort();
+            return Optional.of(new Origin(scheme, address.getHost().toLowerCase(Locale.ROOT), port));
         }
     }
 

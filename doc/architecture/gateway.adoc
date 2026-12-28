@@ -166,17 +166,17 @@ Management endpoint auth-mode is configured via static NiFi properties:
 |`/nifi-api/processors/jwt/gateway/test`
 |Yes
 |POST
-|Proxies test requests to gateway + SSRF protection
+|Proxies test requests to the gateway of the processor, and to no other host or port
 
 |`/nifi-api/processors/jwt/gateway/token-fetch`
 |Yes
 |POST
-|Proxies OAuth token requests to the IDP
+|Proxies OAuth token requests to the scheme, host and port of a configured issuer
 
 |`/nifi-api/processors/jwt/gateway/discover-token-endpoint`
 |Yes
 |POST
-|Fetches OIDC discovery for the token endpoint
+|Reads the token endpoint from the discovery document of an issuer, with the same rule for its address
 
 |`/nifi-api/processors/jwt/component-info`
 |Yes
@@ -193,6 +193,9 @@ Management endpoint auth-mode is configured via static NiFi properties:
 |GET
 |`ProxyContextPathServlet` — returns the NiFi web context path for the custom UI to resolve API base URLs
 |===
+
+The `gateway/*` endpoints answer with 400 if the component is not a `RestApiGateway`. They take the port
+and the issuers from its properties, and a component of any type can have properties with these names.
 
 === Gateway Embedded Jetty Endpoints (Layer 3)
 

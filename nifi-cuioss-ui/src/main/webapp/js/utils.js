@@ -1124,7 +1124,7 @@ export const validateIssuerConfig = (fd) => {
  * @param {Object|Error|null} error
  * @returns {string}
  */
-const extractErrorMessage = (error) => {
+export const extractErrorMessage = (error) => {
     if (!error) return t('common.error.unknown');
     if (error.responseJSON?.message) return error.responseJSON.message;
     if (error.responseJSON?.error) return error.responseJSON.error;

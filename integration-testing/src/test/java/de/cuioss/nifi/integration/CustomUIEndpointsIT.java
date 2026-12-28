@@ -20,6 +20,7 @@ import io.restassured.builder.RequestSpecBuilder;
 import io.restassured.config.RestAssuredConfig;
 import io.restassured.config.SSLConfig;
 import io.restassured.http.ContentType;
+import io.restassured.response.ValidatableResponse;
 import io.restassured.specification.RequestSpecification;
 import org.jspecify.annotations.NullMarked;
 import org.junit.jupiter.api.BeforeAll;
@@ -417,6 +418,9 @@ class CustomUIEndpointsIT {
     @DisplayName("Gateway Proxy Endpoints")
     class GatewayProxyEndpoints {
 
+        /** The issuer of the gateway in flow.json.gz. */
+        private static final String ISSUER = "https://keycloak:8443/realms/oauth_integration_tests";
+
         @Test
         @DisplayName("should return gateway config with routes and component class")
         void gatewayConfigReturnsJson() {
@@ -487,6 +491,62 @@ class CustomUIEndpointsIT {
                     .statusCode(200)
                     .contentType(ContentType.JSON)
                     .body("status", equalTo(200));
+        }
+
+        @Test
+        @DisplayName("should refuse the ID of a processor that is not a gateway")
+        void gatewayTestRefusesOtherProcessor() {
+            // authSpec carries the ID of the MultiIssuerJWTTokenAuthenticator
+            given().spec(authSpec)
+                    .body(Map.of("path", "/api/data", "method", "GET"))
+                    .when()
+                    .post("/nifi-api/processors/jwt/gateway/test")
+                    .then()
+                    .statusCode(400)
+                    .body("error", endsWith("is not a RestApiGatewayProcessor"));
+        }
+
+        @Test
+        @DisplayName("should discover the token endpoint of the configured issuer and fetch a token there")
+        void tokenFetchHappyPath() {
+            String tokenEndpoint = given().spec(gatewayAuthSpec)
+                    .body(Map.of("issuerUrl", ISSUER))
+                    .when()
+                    .post("/nifi-api/processors/jwt/gateway/discover-token-endpoint")
+                    .then()
+                    .statusCode(200)
+                    .extract()
+                    .path("tokenEndpoint");
+
+            fetchToken(tokenEndpoint)
+                    .statusCode(200)
+                    .body("idpStatus", equalTo(200))
+                    .body("access_token", not(emptyOrNullString()));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"http://keycloak:8443", "http://keycloak:8080", "https://keycloak:9000"})
+        @DisplayName("should send a token request only to the scheme, host and port of the configured issuer")
+        void tokenFetchRefusesOtherAddress(String server) {
+            // The issuer of the gateway is https://keycloak:8443. The same server also listens on port 8080
+            // without TLS, and on port 9000 for its management.
+            fetchToken(server + "/realms/oauth_integration_tests/protocol/openid-connect/token")
+                    .statusCode(400)
+                    .body("error", equalTo(
+                            "The token endpoint must have the scheme, host and port of a configured issuer"));
+        }
+
+        private ValidatableResponse fetchToken(String tokenEndpoint) {
+            return given().spec(gatewayAuthSpec)
+                    .body(Map.of(
+                            "tokenEndpointUrl", tokenEndpoint,
+                            "grantType", "password",
+                            "clientId", CLIENT_ID,
+                            "username", TEST_USER,
+                            "password", TEST_USER_PASSWORD))
+                    .when()
+                    .post("/nifi-api/processors/jwt/gateway/token-fetch")
+                    .then();
         }
     }
 

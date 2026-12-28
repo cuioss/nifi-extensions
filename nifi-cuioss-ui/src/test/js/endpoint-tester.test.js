@@ -45,11 +45,22 @@ const SAMPLE_RESPONSE = {
     body: '{"users":["alice","bob"]}'
 };
 
+/** The error that api.js throws if the servlet refuses a request with this reason. */
+const refusal = (reason) => Object.assign(new Error('HTTP 400: Bad Request'), {
+    status: 400,
+    statusText: 'Bad Request',
+    responseText: JSON.stringify({ error: reason }),
+    responseJSON: { error: reason }
+});
+
 describe('endpoint-tester', () => {
     let container;
 
     beforeEach(() => {
-        utils.t.mockImplementation((key) => key);
+        utils.t.mockImplementation((key, ...params) => [key, ...params].join(' '));
+        utils.extractErrorMessage.mockImplementation(
+            jest.requireActual('../../main/webapp/js/utils.js').extractErrorMessage
+        );
         // endpoint-tester now escapes via the shared utils.sanitizeHtml (replacing its former
         // local escapeHtml/escapeAttr); stub it so option values/text render as-is.
         utils.sanitizeHtml.mockImplementation((s) => (s == null ? '' : String(s)));
@@ -280,7 +291,19 @@ describe('endpoint-tester', () => {
         await new Promise((r) => setTimeout(r, 10));
 
         const body = container.querySelector('.response-body');
-        expect(body.textContent).toContain('tester.error.request.failed');
+        expect(body.textContent).toBe('tester.error.request.failed Network error');
+    });
+
+    it('should show why the servlet refuses a test request', async () => {
+        api.sendGatewayTestRequest.mockRejectedValue(refusal('The path must start with \'/\''));
+
+        await init(container);
+
+        container.querySelector('.send-request-button').click();
+        await new Promise((r) => setTimeout(r, 10));
+
+        const body = container.querySelector('.response-body');
+        expect(body.textContent).toBe('tester.error.request.failed The path must start with \'/\'');
     });
 
     it('should not re-initialize if already initialized', async () => {
@@ -588,7 +611,26 @@ describe('endpoint-tester', () => {
 
             const status = container.querySelector('.token-fetch-status');
             expect(status.classList.contains('error')).toBe(true);
-            expect(status.textContent).toContain('tester.token.fetch.error');
+            expect(status.textContent).toBe('tester.token.fetch.error Network error');
+        });
+
+        it('should show why the servlet refuses a token endpoint', async () => {
+            const reason = 'The token endpoint must have the scheme, host and port of a configured issuer';
+            api.fetchOAuthToken.mockRejectedValue(refusal(reason));
+
+            await init(container);
+
+            container.querySelector('.token-endpoint-url').value = 'http://keycloak:8443/token';
+            container.querySelector('.tf-client-id').value = 'test-client';
+            container.querySelector('.tf-username').value = 'testUser';
+            container.querySelector('.tf-password').value = 'testPass';
+
+            container.querySelector('.fetch-token-btn').click();
+            await new Promise((r) => setTimeout(r, 10));
+
+            const status = container.querySelector('.token-fetch-status');
+            expect(status.classList.contains('error')).toBe(true);
+            expect(status.textContent).toBe(`tester.token.fetch.error ${reason}`);
         });
 
         it('should show error when token endpoint URL is missing', async () => {
@@ -746,8 +788,8 @@ describe('endpoint-tester', () => {
             );
         });
 
-        it('should show error when token endpoint discovery fails', async () => {
-            api.discoverTokenEndpoint.mockRejectedValue(new Error('Discovery failed'));
+        it('should show why token endpoint discovery fails', async () => {
+            api.discoverTokenEndpoint.mockRejectedValue(refusal('OIDC discovery failed'));
 
             await init(container);
             await new Promise((r) => setTimeout(r, 10));
@@ -758,6 +800,7 @@ describe('endpoint-tester', () => {
 
             const status = container.querySelector('.token-fetch-status');
             expect(status.classList.contains('error')).toBe(true);
+            expect(status.textContent).toBe('tester.token.fetch.error OIDC discovery failed');
         });
     });
 

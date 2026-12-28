@@ -39,7 +39,8 @@ Whoever follows the quick start word by word gets a service that cannot be enabl
 
 | Is the code correct, also at the edges?
 | The normal path is, and many edges are handled with care.
-But requests can get lost after they were accepted (xref:code-review-rest-gateway.adoc#_gw_101[GW-101], xref:code-review-rest-gateway.adoc#_gw_107[GW-107]), the schema check ignores everything after the first JSON value (xref:code-review-rest-gateway.adoc#_gw_102[GW-102]), and ordinary query values are refused or changed (xref:code-review-rest-gateway.adoc#_gw_129[GW-129]).
+But requests can get lost after they were accepted (xref:code-review-rest-gateway.adoc#_gw_101[GW-101], xref:code-review-rest-gateway.adoc#_gw_107[GW-107]), and the schema check ignores everything after the first JSON value (xref:code-review-rest-gateway.adoc#_gw_102[GW-102]).
+Ordinary query values were refused or changed until 28 December 2026 (xref:code-review-rest-gateway.adoc#_gw_129[GW-129]).
 In the UI, one wrong path stops all routes (xref:code-review-ui.adoc#_ui_113[UI-113]), and on the page of the JWT processor the issuer editor saves in a place that nobody reads (xref:code-review-ui.adoc#_ui_101[UI-101]).
 
 | Are there hidden traps, a false feeling of security?
@@ -95,7 +96,7 @@ State of 28 December 2026.
 Each finding named here has a note *Since the review*.
 What stands before this note still describes commit `35bcb05`.
 
-Three findings are fixed, and fourteen are partly fixed:
+Five findings are fixed, and thirteen are partly fixed:
 
 [cols="2,4,4"]
 |===
@@ -103,6 +104,10 @@ Three findings are fixed, and fourteen are partly fixed:
 
 | xref:code-review-rest-gateway.adoc#_gw_129[GW-129], MAJOR, fixed
 | The gateway decodes the query once. Ordinary values reach the flow as the client meant them, and what is encoded twice is refused.
+| Nothing.
+
+| xref:code-review-ui.adoc#_ui_119[UI-119], MAJOR, fixed
+| Test requests of the UI only go to the host and port of the selected gateway, and token requests only to its issuers.
 | Nothing.
 
 | xref:code-review-rest-gateway.adoc#_gw_116[GW-116], MINOR, fixed
@@ -113,6 +118,10 @@ Three findings are fixed, and fourteen are partly fixed:
 | No other program can answer in place of a test server any more, because the servers listen on `127.0.0.1`. The retry is gone, and a test ends if no answer comes.
 | Nothing.
 
+| xref:security-review.adoc#_sec_123[SEC-123], MINOR, fixed
+| A user who may only read other components no longer sees the routes of the configuration file.
+| Nothing.
+
 | xref:security-review.adoc#_sec_116[SEC-116], MAJOR
 | The job that runs Maven and npm has no key for publishing any more, and the job that has the keys starts neither.
 | npm packages can still change the files that are published.
@@ -120,10 +129,6 @@ Three findings are fixed, and fourteen are partly fixed:
 | xref:test-quality-java.adoc#_tqj_101[TQJ-101], MAJOR
 | New tests fail if the gateway stops checking the path, the query values or the header values, or if it uses a weaker preset.
 | Most of the 226 attack cases still pass without any check.
-
-| xref:code-review-ui.adoc#_ui_119[UI-119], MAJOR
-| A test request only goes to the selected gateway, and to no other host or port.
-| A token request can still go to another port of the identity provider.
 
 | xref:build-ci-container-review.adoc#_bld_115[BLD-115], MINOR
 | A release waits until Maven Central has accepted the files. The tag and the GitHub release come only after that.
@@ -176,6 +181,7 @@ These findings are still open, but something around them has changed:
 * xref:build-ci-container-review.adoc#_bld_130[BLD-130]: logs and reports are still public. But if publishing them fails, this step can now be repeated without running the tests again.
 * xref:test-quality-java.adoc#_tqj_113[TQJ-113]: query values are now tested with generated text, path and claim values are not.
 * xref:security-review.adoc#_sec_113[SEC-113]: a wrongly encoded query no longer leads to an error 500.
+* xref:code-review-ui.adoc#_ui_134[UI-134] and xref:code-review-ui.adoc#_ui_117[UI-117]: the Endpoint Tester now shows why a request was refused. If the lookup of the issuers fails, the reason is still wrong.
 * xref:code-review-ui.adoc#_ui_121[UI-121] and xref:test-quality-js-e2e-integration.adoc#_tqf_102[TQF-102]: single statements no longer fit, because cui-http 3.4 refuses more.
 
 Most of this comes from two updates: the shared workflows of the organization in version v0.54.1 (#757), and cui-http 3.4 (#759).
@@ -206,7 +212,7 @@ It puts two deadlines first, then small changes with a large effect.
 * The test for key addresses in the UI can block NiFi's web interface (xref:security-review.adoc#_sec_115[SEC-115]).
 * A YAML file with an unexpected shape can keep NiFi from starting (xref:code-review-jwt-core.adoc#_core_108[CORE-108]).
 . *Rights and access rules in the UI*
-* A NiFi user who may only view a processor can send requests that count as local (xref:code-review-ui.adoc#_ui_116[UI-116]), and can reach other ports of the identity provider (xref:code-review-ui.adoc#_ui_119[UI-119]). For the test of key addresses, any NiFi login is enough (xref:code-review-ui.adoc#_ui_147[UI-147]).
+* A NiFi user who may only view a processor can send requests that count as local (xref:code-review-ui.adoc#_ui_116[UI-116]). For the test of key addresses, any NiFi login is enough (xref:code-review-ui.adoc#_ui_147[UI-147]).
 * The UI confirms changes of access rules that did not happen, or brings old rules back (xref:code-review-ui.adoc#_ui_104[UI-104], xref:code-review-ui.adoc#_ui_107[UI-107], xref:code-review-ui.adoc#_ui_108[UI-108], xref:code-review-ui.adoc#_ui_127[UI-127], xref:code-review-ui.adoc#_ui_128[UI-128], xref:code-review-ui.adoc#_ui_148[UI-148]).
 . *Needs a decision*
 * Should local requests pass without a token by default (xref:code-review-rest-gateway.adoc#_gw_105[GW-105])?
@@ -239,7 +245,7 @@ It puts two deadlines first, then small changes with a large effect.
 |===
 
 The numbers are those of the review.
-One MAJOR and two MINOR findings are fixed by now, and three MAJOR, ten MINOR and one INFO finding are partly fixed, see <<_done,Done since the review>>.
+Two MAJOR and three MINOR findings are fixed by now, and two MAJOR, ten MINOR and one INFO finding are partly fixed, see <<_done,Done since the review>>.
 
 xref:follow-up-august-2026.adoc[What became of the August findings] shows the state of all 119 findings of the review of 15 August 2026.
 
@@ -303,6 +309,8 @@ The part of xref:code-review-rest-gateway.adoc#_gw_131[GW-131] about the setting
 The notes on xref:test-quality-java.adoc#_tqj_108[TQJ-108] and xref:test-quality-java.adoc#_tqj_115[TQJ-115] came on 28 December, together with the repair. Three mistakes were built into the code to see whether the new tests notice them, and they noticed all three.
 For the repair of xref:code-review-rest-gateway.adoc#_gw_129[GW-129] and xref:code-review-rest-gateway.adoc#_gw_116[GW-116] on the same day, the requests of both findings were sent to the gateway again.
 The tests noticed all 16 mistakes that were built in.
+For the repair of xref:code-review-ui.adoc#_ui_119[UI-119] and xref:security-review.adoc#_sec_123[SEC-123], also on that day, the requests were tried with a real NiFi and Keycloak as well.
+The tests noticed all 17 mistakes that were built in.
 
 === Limits
 
