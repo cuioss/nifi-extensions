@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   dependency-review:
-    uses: cuioss/cuioss-organization/.github/workflows/reusable-dependency-review.yml@7a0807a52678f0f1d56a40897bf1d07cb4cf002e # v0.54.1
+    uses: cuioss/cuioss-organization/.github/workflows/reusable-dependency-review.yml@fdc524a1fdf6360fcafc16244ccd58d8e096bf63 # v0.54.2
     permissions:
       contents: read
       pull-requests: write
